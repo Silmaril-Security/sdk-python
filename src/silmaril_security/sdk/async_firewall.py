@@ -447,13 +447,29 @@ class AsyncFirewall:
         self._begin_request()
         max_retries = _retry_budget(self.max_retries)
         try:
+            # Encode the logical body once, before the first await, with httpx's own
+            # JSON encoder. The first attempt sends this original request and retries
+            # resend its frozen bytes, so caller edits to nested metadata between
+            # attempts cannot change a request that keeps its request ID.
+            first_request = client.build_request(
+                "POST",
+                self.api_url,
+                json=payload,
+                headers=headers,
+                timeout=self.timeout,
+            )
+            body = first_request.content
             for attempt in range(max_retries + 1):
-                request = client.build_request(
-                    "POST",
-                    self.api_url,
-                    json=payload,
-                    headers=headers,
-                    timeout=self.timeout,
+                request = (
+                    first_request
+                    if attempt == 0
+                    else client.build_request(
+                        "POST",
+                        self.api_url,
+                        content=body,
+                        headers=headers,
+                        timeout=self.timeout,
+                    )
                 )
                 retry_after: str | None = None
                 should_retry = False

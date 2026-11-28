@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.2
+
+- Freeze async single and batch request bytes before the first send so retries preserve request metadata and identity.
+
 ## 0.11.1
 
 - Honor `Retry-After` on retryable HTTP error responses in the synchronous

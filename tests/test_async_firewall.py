@@ -1035,6 +1035,66 @@ async def test_body_read_error_is_retried_and_then_succeeds(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_retries_resend_identical_body_despite_nested_metadata_mutation(batch, monkeypatch):
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(503, request=request)
+        result_body = {"prediction": "BENIGN", "score": 0.1, "threshold": 0.5}
+        return httpx.Response(
+            200,
+            request=request,
+            json={"predictions": [result_body]} if batch else result_body,
+        )
+
+    nested = {"tags": ["first"]}
+    metadata = {"trace": nested, "silmaril": {"custom": {"value": "first"}}}
+
+    async def mutate_during_backoff(attempt: int, retry_after: str | None) -> None:
+        nested["tags"].append("mutated")
+        metadata["silmaril"]["custom"]["value"] = "mutated"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        real_build_request = client.build_request
+        build_calls: list[dict[str, Any]] = []
+
+        def counting_build_request(*args: Any, **kwargs: Any) -> httpx.Request:
+            build_calls.append(kwargs)
+            return real_build_request(*args, **kwargs)
+
+        monkeypatch.setattr(client, "build_request", counting_build_request)
+        fw = AsyncFirewall(
+            api_key="sk",
+            api_url=TEST_API_URL,
+            http_client=client,
+            max_retries=1,
+        )
+        monkeypatch.setattr(fw, "_sleep_before_retry", mutate_during_backoff)
+        if batch:
+            await fw.classify_batch(["text"], metadata=[metadata], request_id="req-fixed")
+        else:
+            await fw.classify("text", metadata=metadata, request_id="req-fixed")
+        client_open_after_call = not client.is_closed
+
+    assert len(seen) == 2
+    # The caller's client builds the first attempt once; only the retry rebuilds.
+    assert ["json" in call for call in build_calls] == [True, False]
+    assert client_open_after_call
+    assert seen[0].content == seen[1].content
+    assert seen[0].headers == seen[1].headers
+    assert seen[0].headers["content-type"] == "application/json"
+    sent = json.loads(seen[1].content)
+    sent_metadata = sent["metadata"][0] if batch else sent["metadata"]
+    assert sent_metadata["trace"] == {"tags": ["first"]}
+    assert sent_metadata["silmaril"]["custom"] == {"value": "first"}
+    assert sent_metadata["silmaril"]["request_id"] == "req-fixed"
+    assert nested["tags"] == ["first", "mutated"]
+
+
+@pytest.mark.asyncio
 async def test_error_body_read_failure_follows_transport_retry_policy(monkeypatch):
     attempts = 0
 
