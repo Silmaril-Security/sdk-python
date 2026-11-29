@@ -441,7 +441,10 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         self._deferred.settled(scope)
 
     async def flush(self) -> None:
-        """Wait for every classification outstanding on this handler, foreground or background."""
+        """Wait for every check queued on this handler, foreground or background.
+
+        Parallel and background checks are queued; sequential checks are not.
+        """
         await self._pending.drain(asyncio.current_task())
 
     async def _settle_root(self, run_id: UUID | str) -> None:

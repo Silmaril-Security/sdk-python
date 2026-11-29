@@ -662,7 +662,12 @@ class Firewall:
         return result
 
     def flush(self) -> None:
-        """Wait for every classification outstanding on this client, foreground or background."""
+        """Wait for every check queued on this client, foreground or background.
+
+        ``protect()`` and the parallel or background checks of framework handlers
+        are queued. Direct ``classify()`` and ``classify_batch()`` calls are not,
+        and the operation that ``protect()`` runs is not awaited.
+        """
         self._pending.drain()
 
     @cached_property

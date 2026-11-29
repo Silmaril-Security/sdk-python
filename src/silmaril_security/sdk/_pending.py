@@ -167,7 +167,7 @@ class PendingVerdicts:
             link.set_result(None)
 
     def drain(self) -> None:
-        """Wait for every classification started so far, foreground or background."""
+        """Wait for every classification queued so far, foreground or background."""
         while True:
             with self._lock:
                 outstanding = set(self._outstanding)
@@ -309,7 +309,7 @@ class AsyncPendingVerdicts:
         self._closers.discard(blocker)
 
     async def drain(self, caller: asyncio.Task[Any] | None = None, *, closing: bool = False) -> None:
-        """Wait for every classification started so far, foreground or background.
+        """Wait for every classification queued so far, foreground or background.
 
         A drain awaited from inside a queued classification cannot wait for that
         classification, nor for others whose callbacks are themselves waiting on
