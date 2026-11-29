@@ -1094,6 +1094,54 @@ async def test_retries_resend_identical_body_despite_nested_metadata_mutation(ba
     assert nested["tags"] == ["first", "mutated"]
 
 
+class OversizedErrorBodyFailingClose(httpx.AsyncByteStream):
+    async def __aiter__(self) -> Any:
+        yield b"e" * (_MAX_ERROR_BODY_BYTES * 2)
+
+    async def aclose(self) -> None:
+        raise httpx.ReadError("close broke")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_retry_after_error_body_close_failure_resends_original_body(batch, monkeypatch):
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(400, request=request, stream=OversizedErrorBodyFailingClose())
+        result_body = {"prediction": "BENIGN", "score": 0.1, "threshold": 0.5}
+        return httpx.Response(
+            200,
+            request=request,
+            json={"predictions": [result_body]} if batch else result_body,
+        )
+
+    async def no_sleep(attempt: int, retry_after: str | None) -> None:
+        return None
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        fw = AsyncFirewall(
+            api_key="sk",
+            api_url=TEST_API_URL,
+            http_client=client,
+            max_retries=1,
+        )
+        monkeypatch.setattr(fw, "_sleep_before_retry", no_sleep)
+        if batch:
+            await fw.classify_batch(["text"], request_id="req-fixed")
+        else:
+            await fw.classify("text", request_id="req-fixed")
+
+    assert len(seen) == 2
+    assert seen[1].content == seen[0].content
+    assert seen[1].headers["content-type"] == "application/json"
+    sent = json.loads(seen[1].content)
+    sent_metadata = sent["metadata"][0] if batch else sent["metadata"]
+    assert sent_metadata["silmaril"]["request_id"] == "req-fixed"
+
+
 @pytest.mark.asyncio
 async def test_error_body_read_failure_follows_transport_retry_policy(monkeypatch):
     attempts = 0

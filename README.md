@@ -42,7 +42,7 @@ pip install silmaril-security-sdk
 For reproducible installs, pin a tagged release:
 
 ```sh
-pip install silmaril-security-sdk==0.11.2
+pip install silmaril-security-sdk==0.11.3
 ```
 
 Use a GitHub branch install only when you intentionally want the current branch
@@ -646,8 +646,11 @@ a `metadata.conversationId`. If the operation raises, or the task awaiting
 `AsyncFirewall.protect()` is cancelled, a Block-mode check that has not been
 sent is withdrawn and the async operation is cancelled and awaited. A
 withdrawn check keeps its place in line, so later checks for that conversation
-still wait for earlier ones. `fw.flush()` waits for background
-classifications to finish, for example before a serverless handler returns;
+still wait for earlier ones. `fw.flush()` waits for every check queued on the
+client to finish, foreground or background, for example before a serverless
+handler returns. `protect()` and the parallel or background checks of
+framework handlers are queued. Direct `classify()` calls are not, and
+`flush()` does not wait for the operation that `protect()` runs;
 `AsyncFirewall.aclose()` does the same before it closes, and still closes the
 pool if the task awaiting it is cancelled. Calling `aclose()` from
 `on_classify` does not wait for classifications queued behind the one that
@@ -749,7 +752,8 @@ streamed token. Callbacks cannot cancel a model call, so a late block discards
 its output. A deferred block stays visible to every callback of that run until
 the run ends, so concurrent branches all stop on it. In Shadow mode every check
 runs in the background and nothing is joined, unless `fail_open=False` requires
-each classification to succeed. `fw.flush()` waits for those checks; an async
+each classification to succeed. `fw.flush()` waits for those checks along with
+any other check queued on the client; an async
 handler created from a synchronous `Firewall` tracks its own, so await
 `handler.flush()` there.
 

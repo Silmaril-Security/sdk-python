@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.3
+
+- Keep the async request bytes when an attempt reads an HTTP error body and then
+  fails to close the response, so the retry resends the original request.
+- Document that `flush()` waits for every check queued on the client or
+  handler, foreground included, and not for direct `classify()` calls or the
+  operation that `protect()` runs.
+
 ## 0.11.2
 
 - Freeze async single and batch request bytes before the first send so retries preserve request metadata and identity.
