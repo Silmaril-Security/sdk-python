@@ -662,7 +662,7 @@ class Firewall:
         return result
 
     def flush(self) -> None:
-        """Wait for classifications still running in the background."""
+        """Wait for every classification outstanding on this client, foreground or background."""
         self._pending.drain()
 
     @cached_property

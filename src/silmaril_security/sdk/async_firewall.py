@@ -373,7 +373,7 @@ class AsyncFirewall:
         return result
 
     async def flush(self) -> None:
-        """Wait for classifications still running in the background."""
+        """Wait for every classification outstanding on this client, foreground or background."""
         await self._pending.drain(asyncio.current_task())
 
     def as_async_langchain_handler(self, **options: Any) -> Any:
@@ -491,13 +491,13 @@ class AsyncFirewall:
                         elif response.status_code >= 300:
                             # Read the error body as a capped stream so an oversized
                             # response is never buffered in full just to be truncated.
-                            body = await _aread_capped_error_body(
+                            error_body = await _aread_capped_error_body(
                                 response, self._httpx.HTTPError
                             )
                             raise SilmarilApiError(
                                 status=response.status_code,
                                 status_text=response.reason_phrase,
-                                body=body,
+                                body=error_body,
                             )
                         else:
                             await response.aread()
