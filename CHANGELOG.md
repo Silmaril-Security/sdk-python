@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.4
+
+- Validate the async client before starting a protected operation.
+- Reject reentrant synchronous Flush calls from their own queued callback.
+
 ## 0.11.3
 
 - Keep the async request bytes when an attempt reads an HTTP error body and then
