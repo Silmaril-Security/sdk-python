@@ -519,3 +519,26 @@ def test_background_check_is_remembered_only_after_it_succeeds(monkeypatch):
     fw.flush()
 
     assert calls == [HookLabel.USER_INPUT, HookLabel.USER_INPUT]
+
+
+def test_parallel_tool_result_with_an_unpaired_surrogate_is_classified(monkeypatch):
+    hooks, classify, _ = _verdicts("payload")
+    fw = Firewall(api_key="sk", api_url=URL)
+    monkeypatch.setattr(fw, "_classify_raw", classify)
+    middleware = create_deepagents_middleware(fw, parallel=True)
+    tool_request = _request([])
+    tool_request.tool_call["id"] = "call-0"
+    text = "partial \ud83d result"
+
+    result = middleware.wrap_tool_call(tool_request, lambda _: ToolMessage(text, tool_call_id="call-0"))
+    response = middleware.wrap_model_call(
+        _model_request([
+            HumanMessage("question", id="human-1"),
+            *_search_calls("x"),
+            ToolMessage(text, tool_call_id="call-0", id="tool-1"),
+        ]),
+        lambda _: AIMessage("answer"),
+    )
+
+    assert result.content == text and response.content == "answer"
+    assert hooks.count(HookLabel.TOOL_RESPONSE) == 1

@@ -285,7 +285,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
 
     def _result_key(self, request: Any, tool_call_id: str, text: str) -> tuple[str | None, str, str]:
         """Bind a pending tool verdict to the result it classified."""
-        return conversation_id(self._metadata(request)), tool_call_id, hashlib.sha256(text.encode()).hexdigest()
+        return conversation_id(self._metadata(request)), tool_call_id, hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
     def _remember(self, request: Any, tool_call_id: str, text: str, pending: Any) -> None:
         with self._lock:
