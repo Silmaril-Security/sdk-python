@@ -655,7 +655,9 @@ framework handlers are queued. Direct `classify()` calls are not, and
 pool if the task awaiting it is cancelled. Calling `aclose()` from
 `on_classify` does not wait for classifications queued behind the one that
 invoked the callback. `on_classify` runs on a worker thread for a
-classification started by the synchronous `protect()`.
+classification started by the synchronous `protect()`. Call synchronous
+`flush()` outside that callback. Calling it from a callback on the same queue
+raises `RuntimeError`.
 
 ## Migration Notes
 

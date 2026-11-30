@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from threading import Lock
+from threading import Lock, local
 from typing import Any, TypeVar
 
 LOG = logging.getLogger("silmaril_security.sdk")
@@ -100,6 +100,7 @@ class PendingVerdicts:
             max_workers=max_concurrent, thread_name_prefix="silmaril-classify"
         )
         self._lock = Lock()
+        self._worker = local()
         self._depths = _Depths(max_concurrent, max_queued)
         self._tails: dict[str, Future[None]] = {}
         self._outstanding: set[Future[None]] = set()
@@ -150,6 +151,7 @@ class PendingVerdicts:
         conversation: str | None,
         background: bool,
     ) -> None:
+        self._worker.active = True
         try:
             if pending.set_running_or_notify_cancel():
                 try:
@@ -159,6 +161,7 @@ class PendingVerdicts:
                 else:
                     pending.set_result(outcome)
         finally:
+            self._worker.active = False
             with self._lock:
                 self._outstanding.discard(link)
                 self._depths.leave(conversation, background)
@@ -168,6 +171,8 @@ class PendingVerdicts:
 
     def drain(self) -> None:
         """Wait for every classification queued so far, foreground or background."""
+        if getattr(self._worker, "active", False):
+            raise RuntimeError("flush() cannot run inside a queued classification callback")
         while True:
             with self._lock:
                 outstanding = set(self._outstanding)
