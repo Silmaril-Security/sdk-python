@@ -352,6 +352,30 @@ async def test_wrong_event_loop_is_rejected():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "block"])
+async def test_protect_rejects_wrong_loop_and_closed_client_before_operation(mode):
+    ran = []
+
+    async def operation():
+        ran.append("ran")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        fw = AsyncFirewall(api_key="sk", api_url=TEST_API_URL, http_client=client, mode=mode)
+        await fw.classify("bind")
+
+        def protect_on_another_loop() -> None:
+            asyncio.run(fw.protect(operation, text="prompt"))
+
+        with pytest.raises(RuntimeError, match="different event loop"):
+            await asyncio.to_thread(protect_on_another_loop)
+        await fw.aclose()
+        with pytest.raises(RuntimeError, match="closed"):
+            await fw.protect(operation, text="prompt")
+
+    assert ran == []
+
+
+@pytest.mark.asyncio
 async def test_direct_async_callback_runs_before_block_and_failures_do_not_replace_verdict():
     events: list[ClassifyEvent] = []
 

@@ -340,6 +340,7 @@ class AsyncFirewall:
         output: Callable[[_Result], str] | None = None,
     ) -> _Result:
         """Run an operation while its input is classified and withhold a blocked result."""
+        self._check_client_lifecycle()
         metadata = snapshot(metadata)
         classify = partial(self.classify, metadata=metadata, mode=mode, review=review)
         conversation = conversation_id(metadata)
@@ -537,7 +538,7 @@ class AsyncFirewall:
         if self._active_requests == 0:
             self._idle.set()
 
-    def _ensure_client(self) -> Any:
+    def _check_client_lifecycle(self) -> None:
         if self._closed:
             raise RuntimeError("AsyncFirewall is closed")
         if self._closing and not QUEUED.get():
@@ -547,13 +548,16 @@ class AsyncFirewall:
             self._loop = loop
         elif loop is not self._loop:
             raise RuntimeError("AsyncFirewall cannot be used from a different event loop")
+        if self._client is not None and getattr(self._client, "is_closed", False):
+            raise RuntimeError("AsyncFirewall HTTP client is closed")
+
+    def _ensure_client(self) -> Any:
+        self._check_client_lifecycle()
         if self._client is None:
             self._client = self._httpx.AsyncClient(
                 timeout=self.timeout,
                 follow_redirects=False,
             )
-        elif getattr(self._client, "is_closed", False):
-            raise RuntimeError("AsyncFirewall HTTP client is closed")
         return self._client
 
     async def _sleep_before_retry(self, attempt: int, retry_after: str | None) -> None:

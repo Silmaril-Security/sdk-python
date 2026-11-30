@@ -667,6 +667,8 @@ class Firewall:
         ``protect()`` and the parallel or background checks of framework handlers
         are queued. Direct ``classify()`` and ``classify_batch()`` calls are not,
         and the operation that ``protect()`` runs is not awaited.
+        Calling this from a callback for a check on this queue raises
+        `RuntimeError` because that check is still running.
         """
         self._pending.drain()
 

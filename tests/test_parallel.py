@@ -84,6 +84,26 @@ def test_protect_in_shadow_returns_before_the_verdict(monkeypatch):
     assert [event.blocked for event in events] == [True]
 
 
+def test_sync_flush_rejects_its_own_queued_callback(monkeypatch):
+    held = HeldClassification()
+    held.release.set()
+    calls = []
+
+    def unexpected_wait(_outstanding):
+        pytest.fail("the callback tried to wait for its own classification")
+
+    monkeypatch.setattr("silmaril_security.sdk._pending.wait", unexpected_wait)
+
+    def on_classify(_event: ClassifyEvent) -> None:
+        with pytest.raises(RuntimeError, match="queued classification callback"):
+            fw.flush()
+        calls.append("callback completed")
+
+    fw = _firewall(monkeypatch, held, on_classify=on_classify)
+    assert fw.protect(lambda: "answer", text="prompt") == "answer"
+    assert calls == ["callback completed"]
+
+
 def test_background_classifications_for_one_conversation_are_sent_in_order(monkeypatch):
     held = HeldClassification()
     fw = _firewall(monkeypatch, held, mode="shadow")
