@@ -25,6 +25,7 @@ from silmaril_security.sdk._pending import (
     snapshot,
     validate_limits,
 )
+from silmaril_security.sdk._verdicts import VerdictCache
 from silmaril_security.sdk._version import VERSION
 from silmaril_security.sdk.exceptions import (
     BatchFirewallBlockedException,
@@ -675,6 +676,10 @@ class Firewall:
     @cached_property
     def _pending(self) -> PendingVerdicts:
         return PendingVerdicts(self.max_concurrent, self.max_queued)
+
+    @cached_property
+    def _verdicts(self) -> VerdictCache:
+        return VerdictCache()
 
     def as_langchain_handler(self, **options: Any) -> Any:
         """Create a synchronous LangChain callback handler."""

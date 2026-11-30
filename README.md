@@ -42,7 +42,7 @@ pip install silmaril-security-sdk
 For reproducible installs, pin a tagged release:
 
 ```sh
-pip install silmaril-security-sdk==0.11.4
+pip install silmaril-security-sdk==0.12.0
 ```
 
 Use a GitHub branch install only when you intentionally want the current branch
@@ -752,12 +752,20 @@ The `tool_call` and `llm_output` checks always wait for their verdict. A block
 that has already arrived is raised at the next callback, including the next
 streamed token. Callbacks cannot cancel a model call, so a late block discards
 its output. A deferred block stays visible to every callback of that run until
-the run ends, so concurrent branches all stop on it. In Shadow mode every check
-runs in the background and nothing is joined, unless `fail_open=False` requires
-each classification to succeed. `fw.flush()` waits for those checks along with
-any other check queued on the client; an async
-handler created from a synchronous `Firewall` tracks its own, so await
-`handler.flush()` there.
+the run ends, so concurrent branches all stop on it.
+
+`protect_langchain_runnable()` streams hold every chunk until the checks
+started so far have passed, while the model keeps generating. A bare handler
+and `astream_events()` consumers can see tokens before a pending verdict
+arrives, so use the runnable wrapper when streamed output must wait for it.
+
+The client remembers each allowed user message by thread ID and message ID, so
+later model calls in that conversation do not classify the same message again.
+In Shadow and Warn every check runs in the background and nothing is joined,
+unless `fail_open=False` requires each classification to succeed. `fw.flush()`
+waits for those checks along with any other check queued on the client. An
+async handler created from a synchronous `Firewall` tracks its own checks, so
+await `handler.flush()` there.
 
 Async LangChain:
 
@@ -854,12 +862,23 @@ Classification errors allow model and tool execution by default; set
 classification. The middleware classifies with `governance=None`. A governance
 `"block"` on the response is still enforced in Block mode.
 
-Set `middleware_options={"parallel": True}` to classify user input while the
-model call runs. A blocked input replaces the response, and async execution
-cancels the model call. Tool calls and tool results still wait for their
-verdict, because a denied result is replaced before it enters agent state, and
-the input check waits again once `max_blocked_attempts` is reached. Shadow
-mode classifies in the background unless `fail_open=False`.
+Set `middleware_options={"parallel": True}` to classify user input and tool
+results while the next model call runs. A blocked input replaces the response,
+and async execution cancels the model call. A tool result returns to the agent
+at once, and its check is joined when the next model call ends, or when the run
+ends if the tool returned directly. When that check blocks, the middleware
+replaces the result in agent state with the safe tool message, discards the
+model response and runs the model again on the safe history, so the agent sees
+what it would have seen without `parallel`. Late denials count toward
+`max_blocked_attempts`. Tool calls and model output always wait for their
+verdict, and the input check waits again once `max_blocked_attempts` is
+reached. A resumed run checks any tool result whose verdict was never joined
+before the model call uses it.
+
+The client remembers each allowed user message by thread ID and message ID, so
+later model calls in the same conversation do not classify it again. Shadow and
+Warn classify in the background unless `fail_open=False`. LangGraph `messages`
+streams can show tokens from a model call whose response is later discarded.
 
 ### Remote subagents
 

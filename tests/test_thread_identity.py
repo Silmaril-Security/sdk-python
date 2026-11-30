@@ -278,7 +278,9 @@ async def test_deepagents_concurrent_async_and_checkpoint_resume(monkeypatch):
     fw, seen = firewall(monkeypatch, asynchronous=True)
     agent = create_protected_deep_agent(fw, model=EchoModel(), tools=[echo], checkpointer=InMemorySaver())
     await asyncio.gather(*(agent.ainvoke({"messages": [HumanMessage("tool:" + name)]}, config={"configurable": {"thread_id": name}}) for name in ["deep-a", "deep-b"]))
-    assert len(seen) == 10
+    assert sorted(str(kwargs["hook"].value) for _, kwargs in seen) == sorted(
+        ["user_input", "tool_call", "tool_response", "llm_output"] * 2
+    )
     assert all(kwargs["metadata"]["conversationId"] in text for text, kwargs in seen)
     seen.clear()
     result = await agent.ainvoke({"messages": [HumanMessage("followup")]}, config={"configurable": {"thread_id": "deep-a"}})
