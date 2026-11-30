@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
+from concurrent.futures import wait
 from functools import partial
 from typing import Any, TypeVar
 from uuid import UUID, uuid4
@@ -57,6 +58,7 @@ except ImportError as exc:  # pragma: no cover - exercised by packaging consumer
     ) from exc
 
 LOG = logging.getLogger("silmaril_security.sdk.langchain")
+MAX_HELD_CHUNKS = 1024
 _DEFERRED_LABELS = frozenset({HookLabel.USER_INPUT, HookLabel.TOOL_RESPONSE})
 _Input = TypeVar("_Input")
 _Output = TypeVar("_Output")
@@ -174,7 +176,6 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         conversation = conversation_id(metadata)
         if self.background:
             self.firewall._pending.submit(check, conversation, background=True)
-            self.firewall._verdicts.remember(key, False)
         elif not self.parallel:
             check()
         elif hook_label in _DEFERRED_LABELS:
@@ -481,7 +482,6 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         conversation = conversation_id(metadata)
         if self._sync_handler.background:
             self._pending.submit(check, conversation, background=True)
-            self._sync_handler.firewall._verdicts.remember(key, False)
         elif not self._sync_handler.parallel:
             await check()
         elif hook_label in _DEFERRED_LABELS:
@@ -706,6 +706,53 @@ def _verdicts_passed(handlers: Sequence[SilmarilFirewallHandler | AsyncSilmarilF
     return all(handler._deferred.passed() for handler in handlers)
 
 
+def _verdicts(handlers: Sequence[SilmarilFirewallHandler | AsyncSilmarilFirewallHandler]) -> list[Any]:
+    return [verdict for handler in handlers for verdict in handler._deferred.verdicts()]
+
+
+def _released(chunks: Iterator[_Output], handlers: list[Any]) -> Iterator[_Output]:
+    """Hold chunks until every check started beside them has passed, waiting once the buffer is full."""
+    held: list[_Output] = []
+    try:
+        for chunk in chunks:
+            held.append(chunk)
+            if len(held) >= MAX_HELD_CHUNKS:
+                wait(_verdicts(handlers))
+            if _verdicts_passed(handlers):
+                yield from held
+                held.clear()
+        yield from held
+    finally:
+        for handler in handlers:
+            handler._thread_runs.clear()
+
+
+async def _areleased(chunks: AsyncIterator[_Output], handlers: list[Any]) -> AsyncIterator[_Output]:
+    held: list[_Output] = []
+    try:
+        async for chunk in chunks:
+            held.append(chunk)
+            verdicts = _verdicts(handlers)
+            if len(held) >= MAX_HELD_CHUNKS and verdicts:
+                await asyncio.wait([asyncio.wrap_future(verdict) for verdict in verdicts])
+            if _verdicts_passed(handlers):
+                for released in held:
+                    yield released
+                held.clear()
+        for released in held:
+            yield released
+    finally:
+        try:
+            close = getattr(chunks, "aclose", None)
+            if close is not None:
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+        finally:
+            for handler in handlers:
+                handler._thread_runs.clear()
+
+
 def protect_langchain_runnable(
     firewall: Firewall | AsyncFirewall, runnable: Runnable[_Input, _Output], **handler_options: Any,
 ) -> Runnable[_Input, _Output]:
@@ -779,41 +826,25 @@ def protect_langchain_runnable(
             )
 
         def stream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> Iterator[_Output]:
-            created = []
-            held: list[_Output] = []
-            try:
-                for chunk in self._stream_binding(created).stream(input, config, **kwargs):
-                    held.append(chunk)
-                    if _verdicts_passed(created):
-                        yield from held
-                        held.clear()
-                yield from held
-            finally:
-                for handler in created:
-                    handler._thread_runs.clear()
+            created: list[Any] = []
+            return _released(self._stream_binding(created).stream(input, config, **kwargs), created)
 
-        async def astream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> AsyncIterator[_Output]:
-            created = []
-            held: list[_Output] = []
-            iterator = self._stream_binding(created).astream(input, config, **kwargs)
-            try:
-                async for chunk in iterator:
-                    held.append(chunk)
-                    if _verdicts_passed(created):
-                        for released in held:
-                            yield released
-                        held.clear()
-                for released in held:
-                    yield released
-            finally:
-                try:
-                    close = getattr(iterator, "aclose", None)
-                    if close is not None:
-                        result = close()
-                        if inspect.isawaitable(result):
-                            await result
-                finally:
-                    for handler in created:
-                        handler._thread_runs.clear()
+        def transform(
+            self, input: Iterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,
+        ) -> Iterator[_Output]:
+            created: list[Any] = []
+            return _released(self._stream_binding(created).transform(input, config, **kwargs), created)
+
+        def astream(
+            self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any,
+        ) -> AsyncIterator[_Output]:
+            created: list[Any] = []
+            return _areleased(self._stream_binding(created).astream(input, config, **kwargs), created)
+
+        def atransform(
+            self, input: AsyncIterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,
+        ) -> AsyncIterator[_Output]:
+            created: list[Any] = []
+            return _areleased(self._stream_binding(created).atransform(input, config, **kwargs), created)
 
     return PreservingRunnable(_ProtectedBinding(bound=runnable, config_factories=[native_callbacks]))

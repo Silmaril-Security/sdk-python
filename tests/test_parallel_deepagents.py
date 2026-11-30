@@ -16,6 +16,7 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 from langchain_core.tools import tool  # noqa: E402
+from langgraph.types import Command  # noqa: E402
 
 from silmaril_security.sdk import AsyncFirewall, Firewall, HookLabel  # noqa: E402
 from silmaril_security.sdk.deepagents import (  # noqa: E402
@@ -437,3 +438,84 @@ def test_shadow_sends_each_user_message_once(monkeypatch):
 
     assert output["messages"][-1].content == "done"
     assert hooks.count(HookLabel.USER_INPUT) == 1
+
+
+def test_parallel_applies_a_known_notification_denial_before_the_model_runs(monkeypatch):
+    hooks, classify, _ = _verdicts("payload")
+    fw = Firewall(api_key="sk", api_url=URL)
+    monkeypatch.setattr(fw, "_classify_raw", classify)
+    middleware = create_deepagents_middleware(fw, parallel=True)
+    note = HumanMessage("injected payload", id="note-1", additional_kwargs={"lc_source": "async_subagent"})
+    seen = []
+
+    def model(request):
+        seen.append([message.content for message in request.messages])
+        return AIMessage("answer")
+
+    middleware.wrap_model_call(_model_request([HumanMessage("question", id="human-1"), note]), model)
+    middleware.wrap_model_call(_model_request([HumanMessage("question", id="human-1"), note]), model)
+
+    assert seen[-1][-1] == SAFE_TOOL_MESSAGE
+    assert hooks.count(HookLabel.TOOL_RESPONSE) == 1
+
+
+def test_remembered_tool_verdict_is_bound_to_the_result_content(monkeypatch):
+    hooks, classify, _ = _verdicts("payload")
+    fw = Firewall(api_key="sk", api_url=URL)
+    monkeypatch.setattr(fw, "_classify_raw", classify)
+    middleware = create_deepagents_middleware(fw, parallel=True)
+    tool_request = _request([])
+    tool_request.tool_call["id"] = "call-0"
+    middleware.wrap_tool_call(tool_request, lambda _: ToolMessage("clean result", tool_call_id="call-0"))
+    fw.flush()
+
+    response = middleware.wrap_model_call(
+        _model_request([
+            HumanMessage("question", id="human-1"),
+            *_search_calls("x"),
+            ToolMessage("injected payload", tool_call_id="call-0", id="tool-1"),
+        ]),
+        lambda _: AIMessage("answer"),
+    )
+
+    assert response.command.update["messages"][0].content == SAFE_TOOL_MESSAGE
+    assert hooks.count(HookLabel.TOOL_RESPONSE) == 2
+
+
+def test_parallel_checks_command_tool_results_before_they_enter_state(monkeypatch):
+    _, classify, _ = _verdicts("payload")
+    fw = Firewall(api_key="sk", api_url=URL)
+    monkeypatch.setattr(fw, "_classify_raw", classify)
+    middleware = create_deepagents_middleware(fw, parallel=True)
+    command = Command(update={
+        "messages": [ToolMessage("injected payload", tool_call_id="call-1")],
+        "files": {"/notes.txt": "injected payload"},
+    })
+
+    result = middleware.wrap_tool_call(_request([]), lambda _: command)
+
+    assert isinstance(result, ToolMessage) and result.content == SAFE_TOOL_MESSAGE
+
+
+def test_background_check_is_remembered_only_after_it_succeeds(monkeypatch):
+    calls = []
+
+    def classify(text, **options):
+        calls.append(options["hook"])
+        if len(calls) == 1:
+            raise ConnectionError("classifier unavailable")
+        return verdict("BENIGN", options.get("mode"))
+
+    fw = Firewall(api_key="sk", api_url=URL, mode="shadow")
+    monkeypatch.setattr(fw, "_classify_raw", classify)
+    middleware = create_deepagents_middleware(fw)
+    request = _model_request([HumanMessage("question", id="human-1")])
+
+    middleware.wrap_model_call(request, lambda _: AIMessage(""))
+    fw.flush()
+    middleware.wrap_model_call(request, lambda _: AIMessage(""))
+    fw.flush()
+    middleware.wrap_model_call(request, lambda _: AIMessage(""))
+    fw.flush()
+
+    assert calls == [HookLabel.USER_INPUT, HookLabel.USER_INPUT]

@@ -20,7 +20,9 @@ from langchain_core.language_models.fake_chat_models import (  # noqa: E402
 )
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, LLMResult  # noqa: E402
+from langchain_core.runnables import RunnableLambda  # noqa: E402
 
+from silmaril_security.sdk import langchain as langchain_module  # noqa: E402
 from silmaril_security.sdk.langchain import protect_langchain_runnable  # noqa: E402
 
 URL = "https://api.test.invalid/classify"
@@ -451,3 +453,50 @@ def test_user_message_without_identity_is_checked_every_time(monkeypatch):
     protected.invoke([HumanMessage("question")], config={"configurable": {"thread_id": "conversation-1"}})
 
     assert held.hooks == [HookLabel.USER_INPUT, HookLabel.USER_INPUT]
+
+
+def test_composed_stream_withholds_chunks_until_verdict(monkeypatch):
+    held = HeldClassification()
+    fw = _firewall(monkeypatch, held)
+    protected = protect_langchain_runnable(fw, _StreamingModel(responses=["answer"], held=held), parallel=True)
+    chain = RunnableLambda(lambda text: text) | protected
+
+    released = [held.release.is_set() for _ in chain.stream("question")]
+
+    assert len(released) == len("answer")
+    assert all(released)
+
+
+@pytest.mark.asyncio
+async def test_async_composed_stream_withholds_chunks_until_verdict(monkeypatch):
+    held = HeldClassification()
+    fw = _firewall(monkeypatch, held)
+    protected = protect_langchain_runnable(fw, _StreamingModel(responses=["answer"], held=held), parallel=True)
+    chain = RunnableLambda(lambda text: text) | protected
+
+    released = [held.release.is_set() async for _ in chain.astream("question")]
+
+    assert len(released) == len("answer")
+    assert all(released)
+
+
+def test_full_stream_buffer_waits_for_pending_verdicts(monkeypatch):
+    held = HeldClassification()
+    fw = _firewall(monkeypatch, held)
+    monkeypatch.setattr(langchain_module, "MAX_HELD_CHUNKS", 2)
+    pulled = []
+
+    class Model(FakeListChatModel):
+        def _stream(self, *args, **kwargs):
+            for chunk in super()._stream(*args, **kwargs):
+                pulled.append(held.release.is_set())
+                if len(pulled) == 2:
+                    threading.Timer(0.05, held.release.set).start()
+                yield chunk
+
+    protected = protect_langchain_runnable(fw, Model(responses=["abcd"]), parallel=True)
+
+    chunks = list(protected.stream("question"))
+
+    assert len(chunks) == 4
+    assert pulled == [False, False, True, True]
