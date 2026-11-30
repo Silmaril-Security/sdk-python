@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.0
+
+- Make `parallel` behave the same across integrations. Deep Agents now runs
+  tool-result checks beside the next model call, joins them when that call or
+  the run ends, and replaces a blocked result in agent state before running the
+  model again on the safe history. A resumed run checks tool results whose
+  verdict was never joined, and late denials count toward
+  `max_blocked_attempts`.
+- The client remembers allowed user messages by thread ID and message ID, so
+  later model calls in the Deep Agents middleware and LangChain handlers do not
+  classify the same message again.
+- `protect_langchain_runnable()` streams withhold chunks until every check
+  started so far has passed.
+- Warn classifies in the background in the LangChain handlers and the Deep
+  Agents middleware, as Shadow already did. Set `fail_open=False` to keep
+  those checks inline.
+
 ## 0.11.4
 
 - Validate the async client before starting a protected operation.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -13,8 +14,11 @@ from silmaril_security.sdk import AsyncFirewall, Firewall, FirewallBlockedExcept
 
 pytest.importorskip("langchain_core.callbacks")
 
-from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel  # noqa: E402
-from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_core.language_models.fake_chat_models import (  # noqa: E402
+    FakeListChatModel,
+    FakeMessagesListChatModel,
+)
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, LLMResult  # noqa: E402
 
 from silmaril_security.sdk.langchain import protect_langchain_runnable  # noqa: E402
@@ -368,3 +372,82 @@ def test_busy_handler_forgets_only_runs_whose_verdicts_passed(monkeypatch):
         fw.flush()
 
     assert sum(bool(handler._deferred.pending(str(run_id))) for run_id in abandoned) <= 2
+
+
+class _StreamingModel(FakeListChatModel):
+    """Streams its answer, then lets the held input check finish."""
+
+    held: Any = None
+
+    def _stream(self, *args, **kwargs):
+        yield from super()._stream(*args, **kwargs)
+        self.held.release.set()
+
+    async def _astream(self, *args, **kwargs):
+        async for chunk in super()._astream(*args, **kwargs):
+            yield chunk
+        self.held.release.set()
+
+
+def test_runnable_stream_withholds_chunks_until_verdict(monkeypatch):
+    held = HeldClassification()
+    fw = _firewall(monkeypatch, held)
+    protected = protect_langchain_runnable(fw, _StreamingModel(responses=["answer"], held=held), parallel=True)
+
+    released = [held.release.is_set() for _ in protected.stream("question")]
+
+    assert len(released) == len("answer")
+    assert all(released)
+
+
+def test_runnable_stream_releases_nothing_for_a_blocked_input(monkeypatch):
+    held = HeldClassification("MALICIOUS")
+    fw = _firewall(monkeypatch, held)
+    protected = protect_langchain_runnable(fw, _StreamingModel(responses=["answer"], held=held), parallel=True)
+    chunks = []
+
+    with pytest.raises(FirewallBlockedException):
+        chunks.extend(protected.stream("attack"))
+
+    assert chunks == []
+
+
+@pytest.mark.asyncio
+async def test_async_runnable_stream_withholds_chunks_until_verdict(monkeypatch):
+    held = HeldClassification()
+    fw = _firewall(monkeypatch, held)
+    protected = protect_langchain_runnable(fw, _StreamingModel(responses=["answer"], held=held), parallel=True)
+
+    released = [held.release.is_set() async for _ in protected.astream("question")]
+
+    assert len(released) == len("answer")
+    assert all(released)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_model_call_checks_only_new_messages(monkeypatch, parallel):
+    held = HeldClassification()
+    held.release.set()
+    fw = _firewall(monkeypatch, held)
+    protected = protect_langchain_runnable(
+        fw, FakeMessagesListChatModel(responses=[AIMessage(content=""), AIMessage(content="")]), parallel=parallel
+    )
+    config = {"configurable": {"thread_id": "conversation-1"}}
+    history = [HumanMessage("question", id="human-1"), AIMessage("", id="ai-1"), ToolMessage("result", tool_call_id="call-1", id="tool-1")]
+
+    protected.invoke(history[:1], config=config)
+    protected.invoke(history, config=config)
+
+    assert held.hooks == [HookLabel.USER_INPUT]
+
+
+def test_user_message_without_identity_is_checked_every_time(monkeypatch):
+    held = HeldClassification()
+    held.release.set()
+    fw = _firewall(monkeypatch, held)
+    protected = protect_langchain_runnable(fw, FakeMessagesListChatModel(responses=[AIMessage(content="")]))
+
+    protected.invoke([HumanMessage("question")], config={"configurable": {"thread_id": "conversation-1"}})
+    protected.invoke([HumanMessage("question")], config={"configurable": {"thread_id": "conversation-1"}})
+
+    assert held.hooks == [HookLabel.USER_INPUT, HookLabel.USER_INPUT]

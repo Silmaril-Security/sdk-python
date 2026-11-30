@@ -410,6 +410,11 @@ class Deferred:
         with self._lock:
             return self._scopes.pop(scope, [])
 
+    def passed(self) -> bool:
+        """Whether every verdict held for any execution has finished without failing."""
+        with self._lock:
+            return all(_passed(pending) for verdicts in self._scopes.values() for pending in verdicts)
+
     def failure(self, scope: str) -> BaseException | None:
         """Return the failure of a finished verdict without waiting for the rest."""
         finished = [

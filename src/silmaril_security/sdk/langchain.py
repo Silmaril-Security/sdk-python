@@ -25,7 +25,9 @@ from silmaril_security.sdk._utils import (
     extract_text_from_llm_result,
     extract_text_from_prompts,
     extract_text_from_tool_input,
+    find_last_user_message,
 )
+from silmaril_security.sdk._verdicts import VerdictKey, verdict_key
 from silmaril_security.sdk.async_firewall import AsyncFirewall
 from silmaril_security.sdk.exceptions import FirewallBlockedException, ReviewCompatibilityError
 from silmaril_security.sdk.firewall import Firewall
@@ -98,7 +100,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         self.fail_open = fail_open
         self.mode = firewall._effective_mode(mode, shadow_mode)
         self.shadow_mode = self.mode == "shadow"
-        self.background = self.shadow_mode and fail_open
+        self.background = self.mode in ("shadow", "warn") and fail_open
         self.parallel = parallel
         self.on_classify = on_classify
         self.logger = logger or LOG
@@ -165,12 +167,14 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         run_id: UUID | str,
         hook_label: HookLabel,
         tool_name: str | None = None,
+        key: VerdictKey | None = None,
     ) -> None:
         metadata = self._thread_runs.metadata(run_id)
-        check = partial(self._enforce, text, run_id, hook_label, tool_name, metadata)
+        check = partial(self._enforce, text, run_id, hook_label, tool_name, metadata, key)
         conversation = conversation_id(metadata)
         if self.background:
             self.firewall._pending.submit(check, conversation, background=True)
+            self.firewall._verdicts.remember(key, False)
         elif not self.parallel:
             check()
         elif hook_label in _DEFERRED_LABELS:
@@ -189,6 +193,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         hook_label: HookLabel,
         tool_name: str | None,
         metadata: ClassificationMetadata,
+        key: VerdictKey | None = None,
     ) -> None:
         try:
             result = self.firewall._classify_raw(
@@ -234,6 +239,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
                 result=result,
                 run_id=run_id,
             )
+        self.firewall._verdicts.remember(key, False)
 
     @track_callback(start=True)
     def on_chat_model_start(
@@ -251,13 +257,14 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         for batch in messages:
             all_messages.extend(batch)
 
+        key = verdict_key(
+            conversation_id(self._thread_runs.metadata(run_id)), find_last_user_message(all_messages), self.mode
+        )
+        if self.firewall._verdicts.get(key) is False:
+            return
         text = extract_last_user_text(all_messages)
         if text:
-            self._classify(
-                text,
-                run_id,
-                FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START],
-            )
+            self._classify(text, run_id, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], key=key)
 
 
     @track_callback(start=True)
@@ -467,12 +474,14 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         run_id: UUID | str,
         hook_label: HookLabel,
         tool_name: str | None = None,
+        key: VerdictKey | None = None,
     ) -> None:
         metadata = self._thread_runs.metadata(run_id)
-        check = partial(self._enforce, text, run_id, hook_label, tool_name, metadata)
+        check = partial(self._enforce, text, run_id, hook_label, tool_name, metadata, key)
         conversation = conversation_id(metadata)
         if self._sync_handler.background:
             self._pending.submit(check, conversation, background=True)
+            self._sync_handler.firewall._verdicts.remember(key, False)
         elif not self._sync_handler.parallel:
             await check()
         elif hook_label in _DEFERRED_LABELS:
@@ -490,6 +499,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         hook_label: HookLabel,
         tool_name: str | None,
         metadata: ClassificationMetadata,
+        key: VerdictKey | None = None,
     ) -> None:
         try:
             result = await _async_classify_raw(
@@ -536,6 +546,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
                 result=result,
                 run_id=run_id,
             )
+        self._sync_handler.firewall._verdicts.remember(key, False)
 
     @track_callback(start=True)
     async def on_chat_model_start(
@@ -551,9 +562,16 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         all_messages: list[Any] = []
         for batch in messages:
             all_messages.extend(batch)
+        key = verdict_key(
+            conversation_id(self._thread_runs.metadata(run_id)),
+            find_last_user_message(all_messages),
+            self._sync_handler.mode,
+        )
+        if self._sync_handler.firewall._verdicts.get(key) is False:
+            return
         text = extract_last_user_text(all_messages)
         if text:
-            await self._classify(text, run_id, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START])
+            await self._classify(text, run_id, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], key=key)
 
     @track_callback(start=True)
     async def on_llm_start(
@@ -683,6 +701,11 @@ async def _async_classify_raw(
         )
 
 
+def _verdicts_passed(handlers: Sequence[SilmarilFirewallHandler | AsyncSilmarilFirewallHandler]) -> bool:
+    """Streamed chunks wait until every check running beside them has passed."""
+    return all(handler._deferred.passed() for handler in handlers)
+
+
 def protect_langchain_runnable(
     firewall: Firewall | AsyncFirewall, runnable: Runnable[_Input, _Output], **handler_options: Any,
 ) -> Runnable[_Input, _Output]:
@@ -757,18 +780,31 @@ def protect_langchain_runnable(
 
         def stream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> Iterator[_Output]:
             created = []
+            held: list[_Output] = []
             try:
-                yield from self._stream_binding(created).stream(input, config, **kwargs)
+                for chunk in self._stream_binding(created).stream(input, config, **kwargs):
+                    held.append(chunk)
+                    if _verdicts_passed(created):
+                        yield from held
+                        held.clear()
+                yield from held
             finally:
                 for handler in created:
                     handler._thread_runs.clear()
 
         async def astream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> AsyncIterator[_Output]:
             created = []
+            held: list[_Output] = []
             iterator = self._stream_binding(created).astream(input, config, **kwargs)
             try:
                 async for chunk in iterator:
-                    yield chunk
+                    held.append(chunk)
+                    if _verdicts_passed(created):
+                        for released in held:
+                            yield released
+                        held.clear()
+                for released in held:
+                    yield released
             finally:
                 try:
                     close = getattr(iterator, "aclose", None)

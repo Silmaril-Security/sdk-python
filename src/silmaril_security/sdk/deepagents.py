@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import Future
 from functools import partial
 from threading import RLock
 from typing import Any, Literal, NamedTuple, cast
@@ -19,6 +19,7 @@ from silmaril_security.sdk._thread_identity import (
     conversation_metadata,
     reject_conversation_options,
 )
+from silmaril_security.sdk._verdicts import MAX_REMEMBERED, VerdictKey, verdict_key
 from silmaril_security.sdk.async_firewall import AsyncFirewall
 from silmaril_security.sdk.exceptions import ReviewCompatibilityError
 from silmaril_security.sdk.firewall import Firewall
@@ -73,6 +74,41 @@ class _Decision(NamedTuple):
     cacheable: bool = True
 
 
+def _result_text(result: Any) -> str:
+    return str(result.content) if isinstance(result, ToolMessage) else str(result)
+
+
+def _latest_tool_results(messages: Sequence[Any]) -> list[ToolMessage]:
+    """Results answering the newest model turn, other than denials this middleware issued."""
+    index = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage)), None)
+    if index is None:
+        return []
+    calls = {call["id"] for call in messages[index].tool_calls}
+    return [
+        message
+        for message in messages[index + 1:]
+        if isinstance(message, ToolMessage)
+        and message.tool_call_id in calls
+        and message.additional_kwargs.get("silmaril_blocked") != _BLOCKED_TOOL_MARKER
+    ]
+
+
+async def _until_blocked(verdicts: Sequence[Awaitable[_Decision]]) -> bool:
+    for verdict in asyncio.as_completed(verdicts):
+        if (await verdict).enforce:
+            return True
+    return False
+
+
+def _replacing(response: Any, denials: list[ToolMessage]) -> Any:
+    """Answer with the response and replace denied tool results in state by message id."""
+    if not denials:
+        return response
+    if isinstance(response, AIMessage):
+        response = ModelResponse(result=[response])
+    return ExtendedModelResponse(model_response=response, command=Command(update={"messages": denials}))
+
+
 class SilmarilDeepAgentsMiddleware(AgentMiddleware):
     """Protect model and tool boundaries in one Deep Agents graph."""
 
@@ -95,12 +131,12 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         self.firewall = firewall
         self.mode = firewall._effective_mode(mode, None)
         self.fail_open = fail_open
-        self.background = self.mode == "shadow" and fail_open
+        self.background = self.mode in ("shadow", "warn") and fail_open
         self.parallel = parallel
         self.max_blocked_attempts = max_blocked_attempts
         self.on_classify = on_classify
-        self._notification_checks: OrderedDict[tuple[str, str, str, FirewallMode | None], bool] = OrderedDict()
-        self._notification_lock = RLock()
+        self._lock = RLock()
+        self._pending_results: OrderedDict[tuple[str | None, str], Any] = OrderedDict()
 
     def _metadata(self, request: Any) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
@@ -143,7 +179,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         decide, conversation = self._prepared(text, hook, request, tool_name)
         if self.background and text.strip():
             self._sync_firewall()._pending.submit(decide, conversation, background=True)
-            return _Decision(False, self.mode, False)
+            return _Decision(False, self.mode)
         return decide()
 
     def _sync_firewall(self) -> Firewall:
@@ -183,7 +219,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         decide = partial(self._adecide, self.firewall, text, hook, tool_name, metadata)
         if self.background and text.strip():
             self.firewall._pending.submit(decide, conversation_id(metadata), background=True)
-            return _Decision(False, self.mode, False)
+            return _Decision(False, self.mode)
         return await decide()
 
     async def _adecide(self, firewall: AsyncFirewall, text: str, hook: HookLabel, tool_name: str | None, metadata: dict[str, Any]) -> _Decision:
@@ -206,19 +242,87 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         await self._aobserve(ClassifyEvent(hook, tool_name, text, result, blocked, effective_mode == "shadow", mode=effective_mode))
         return _Decision(blocked and effective_mode == "block", effective_mode)
 
-    def _races_model(self, request: ModelRequest) -> bool:
-        """Parallel input checks stop once the blocked-attempt cap needs the verdict first."""
-        return self.parallel and not self.background and self._blocked_count(request) < self.max_blocked_attempts
+    def _defers(self) -> bool:
+        return self.parallel and not self.background
 
-    def _pending_input(self, request: ModelRequest) -> Awaitable[_Decision]:
-        text = self._input(request)
+    def _races_model(self, request: ModelRequest) -> bool:
+        """Parallel checks stop once the blocked-attempt cap needs the verdict first."""
+        return self._defers() and self._blocked_count(request) < self.max_blocked_attempts
+
+    def _submit(self, text: str, hook: HookLabel, request: Any, tool_name: str | None = None) -> Future[_Decision]:
+        return self._sync_firewall()._pending.submit(*self._prepared(text, hook, request, tool_name))
+
+    def _asubmit(self, text: str, hook: HookLabel, request: Any, tool_name: str | None = None) -> Awaitable[_Decision]:
         if isinstance(self.firewall, AsyncFirewall):
             metadata = self._metadata(request)
             return self.firewall._pending.submit(
-                partial(self._adecide, self.firewall, text, HookLabel.USER_INPUT, None, metadata),
+                partial(self._adecide, self.firewall, text, hook, tool_name, metadata),
                 conversation_id(metadata),
             )
-        return asyncio.wrap_future(self.firewall._pending.submit(*self._prepared(text, HookLabel.USER_INPUT, request)))
+        return asyncio.wrap_future(self._submit(text, hook, request, tool_name))
+
+    def _remember(self, request: Any, tool_call_id: str, pending: Any) -> None:
+        with self._lock:
+            self._pending_results[(conversation_id(self._metadata(request)), tool_call_id)] = pending
+            while len(self._pending_results) > MAX_REMEMBERED:
+                self._pending_results.popitem(last=False)
+
+    def _recall(self, request: Any, tool_call_id: str) -> Any:
+        with self._lock:
+            return self._pending_results.pop((conversation_id(self._metadata(request)), tool_call_id), None)
+
+    def _tool_checks(self, request: Any, messages: Sequence[Any], submit: Callable[..., Any]) -> list[tuple[str, Any, Any]]:
+        return [
+            (
+                "tool",
+                message,
+                self._recall(request, message.tool_call_id)
+                or submit(str(message.content), HookLabel.TOOL_RESPONSE, request, message.name),
+            )
+            for message in _latest_tool_results(messages)
+            if not self._remote_notification(message)
+        ]
+
+    def _checks(self, request: ModelRequest, submit: Callable[..., Any]) -> list[tuple[str, Any, Any]]:
+        """Start or collect every check this model call must join, skipping verdicts already known."""
+        checks = self._tool_checks(request, request.messages, submit)
+        if self._checks_input(request):
+            checks.append(("input", self._latest_user(request), submit(self._input(request), HookLabel.USER_INPUT, request)))
+        checks.extend(
+            ("notification", message, submit(message.text, HookLabel.TOOL_RESPONSE, request, "async_subagent"))
+            for message in request.messages
+            if self._remote_notification(message)
+            and self._cached_verdict(self._message_key(request, message)) is None
+        )
+        return checks
+
+    def _resolve(
+        self, request: ModelRequest, checks: list[tuple[str, Any, Any]], decisions: Sequence[_Decision],
+    ) -> tuple[bool, ModelRequest, list[ToolMessage]]:
+        """Return whether the input was blocked, the request to answer, and denied tool results."""
+        replaced: dict[int, Any] = {}
+        denials: list[ToolMessage] = []
+        for (kind, message, _), decision in zip(checks, decisions):
+            if kind != "tool":
+                self._remember_verdict(self._message_key(request, message), decision)
+            if kind == "input":
+                if decision.enforce:
+                    return True, request, []
+                continue
+            if not decision.enforce:
+                continue
+            if kind == "tool":
+                denial = self._denial(message.tool_call_id, message.name, message.id)
+                denials.append(denial)
+                replaced[id(message)] = denial
+            else:
+                replaced[id(message)] = message.model_copy(update={"content": SAFE_TOOL_MESSAGE})
+        if not replaced:
+            return False, request, []
+        return False, request.override(messages=[replaced.get(id(message), message) for message in request.messages]), denials
+
+    def _capped(self, request: ModelRequest, denials: list[ToolMessage]) -> bool:
+        return self._blocked_count(request) + len(denials) >= self.max_blocked_attempts
 
     def _classify(self, text: str, hook: HookLabel, request: Any, tool_name: str | None = None) -> bool:
         return self._classify_decision(text, hook, request, tool_name).enforce
@@ -239,11 +343,12 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             for message in messages[last_user_index + 1:]
         )
 
+    def _latest_user(self, request: ModelRequest) -> HumanMessage | None:
+        return next((message for message in reversed(request.messages) if isinstance(message, HumanMessage)), None)
+
     def _input(self, request: ModelRequest) -> str:
-        return next(
-            (message.text for message in reversed(request.messages) if isinstance(message, HumanMessage)),
-            "",
-        )
+        message = self._latest_user(request)
+        return message.text if message is not None else ""
 
     def _filter_output(self, response: Any, request: ModelRequest) -> Any:
         if isinstance(response, ExtendedModelResponse):
@@ -301,41 +406,25 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             extra.get("deepagents_notification"), dict
         )
 
-    def _notification_key(self, request: ModelRequest, message: Any) -> tuple[str, str, str, FirewallMode | None] | None:
-        thread_id = self._metadata(request).get("conversationId")
-        if not thread_id or not isinstance(message.id, str) or not message.id:
-            return None
-        try:
-            payload = json.dumps([message.content, message.additional_kwargs], sort_keys=True)
-        except (TypeError, ValueError):
-            return None
-        return thread_id, message.id, hashlib.sha256(payload.encode("ascii")).hexdigest(), self.mode
+    def _message_key(self, request: Any, message: Any) -> VerdictKey | None:
+        return verdict_key(self._metadata(request).get("conversationId"), message, self.mode)
 
-    def _cached_notification(self, key: Any) -> bool | None:
-        with self._notification_lock:
-            if key not in self._notification_checks:
-                return None
-            self._notification_checks.move_to_end(key)
-            return self._notification_checks[key]
+    def _cached_verdict(self, key: VerdictKey | None) -> bool | None:
+        return self.firewall._verdicts.get(key)
 
-    def _remember_notification(self, key: Any, decision: _Decision) -> None:
-        if key is None or not decision.cacheable:
-            return
-        with self._notification_lock:
-            self._notification_checks[key] = decision.enforce
-            self._notification_checks.move_to_end(key)
-            while len(self._notification_checks) > 1024:
-                self._notification_checks.popitem(last=False)
+    def _remember_verdict(self, key: VerdictKey | None, decision: _Decision) -> None:
+        if decision.cacheable:
+            self.firewall._verdicts.remember(key, decision.enforce)
 
     def _filter_remote_notifications(self, request: ModelRequest) -> ModelRequest:
         messages = []
         for message in request.messages:
             if self._remote_notification(message):
-                key = self._notification_key(request, message)
-                blocked = self._cached_notification(key)
+                key = self._message_key(request, message)
+                blocked = self._cached_verdict(key)
                 if blocked is None:
                     decision = self._classify_decision(message.text, HookLabel.TOOL_RESPONSE, request, "async_subagent")
-                    self._remember_notification(key, decision)
+                    self._remember_verdict(key, decision)
                     blocked = decision.enforce
                 if blocked:
                     message = message.model_copy(update={"content": SAFE_TOOL_MESSAGE})
@@ -346,26 +435,35 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         messages = []
         for message in request.messages:
             if self._remote_notification(message):
-                key = self._notification_key(request, message)
-                blocked = self._cached_notification(key)
+                key = self._message_key(request, message)
+                blocked = self._cached_verdict(key)
                 if blocked is None:
                     decision = await self._aclassify_decision(message.text, HookLabel.TOOL_RESPONSE, request, "async_subagent")
-                    self._remember_notification(key, decision)
+                    self._remember_verdict(key, decision)
                     blocked = decision.enforce
                 if blocked:
                     message = message.model_copy(update={"content": SAFE_TOOL_MESSAGE})
             messages.append(message)
         return request.override(messages=messages) if any(a is not b for a, b in zip(messages, request.messages)) else request
 
-    def wrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
-        request = self._filter_remote_notifications(request)
-        if self._races_model(request):
-            pending = self._sync_firewall()._pending.submit(*self._prepared(self._input(request), HookLabel.USER_INPUT, request))
-            response = handler(request)
-            if pending.result().enforce:
-                return AIMessage(content=SAFE_OUTPUT_MESSAGE)
-            return self._filter_output(response, request)
-        input_decision = self._classify_decision(self._input(request), HookLabel.USER_INPUT, request)
+    def _checks_input(self, request: ModelRequest) -> bool:
+        """A user message is classified once per conversation, and the cap needs the input verdict."""
+        return (
+            self._cached_verdict(self._message_key(request, self._latest_user(request))) is not False
+            or self._blocked_count(request) >= self.max_blocked_attempts
+        )
+
+    def _input_decision(self, request: ModelRequest) -> _Decision:
+        decision = self._classify_decision(self._input(request), HookLabel.USER_INPUT, request)
+        self._remember_verdict(self._message_key(request, self._latest_user(request)), decision)
+        return decision
+
+    async def _ainput_decision(self, request: ModelRequest) -> _Decision:
+        decision = await self._aclassify_decision(self._input(request), HookLabel.USER_INPUT, request)
+        self._remember_verdict(self._message_key(request, self._latest_user(request)), decision)
+        return decision
+
+    def _stopped(self, request: ModelRequest, input_decision: _Decision) -> AIMessage | None:
         if input_decision.enforce:
             return AIMessage(content=SAFE_OUTPUT_MESSAGE)
         # Safe tool messages are emitted only for Block decisions; do not
@@ -373,35 +471,90 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         cap_mode = input_decision.mode or self.mode or "block"
         if self._blocked_count(request) >= self.max_blocked_attempts and cap_mode == "block":
             return AIMessage(content=SAFE_FINAL_MESSAGE)
+        return None
+
+    def wrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        if self._races_model(request):
+            checks = self._checks(request, self._submit)
+            response = handler(request)
+            blocked, answered, denials = self._resolve(request, checks, [pending.result() for _, _, pending in checks])
+            if blocked:
+                return AIMessage(content=SAFE_OUTPUT_MESSAGE)
+            if answered is request:
+                return self._filter_output(response, request)
+            if self._capped(request, denials):
+                return _replacing(AIMessage(content=SAFE_FINAL_MESSAGE), denials)
+            return _replacing(self._filter_output(handler(answered), answered), denials)
+        request = self._filter_remote_notifications(request)
+        if self._checks_input(request):
+            stopped = self._stopped(request, self._input_decision(request))
+            if stopped is not None:
+                return stopped
         return self._filter_output(handler(request), request)
 
     async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
-        request = await self._afilter_remote_notifications(request)
         if self._races_model(request):
-            decision, response = await race(self._pending_input(request), handler(request), lambda verdict: verdict.enforce)
-            if decision.enforce:
+            checks = self._checks(request, self._asubmit)
+            verdicts = [asyncio.ensure_future(pending) for _, _, pending in checks]
+            try:
+                _, response = await race(_until_blocked(verdicts), handler(request), bool)
+                decisions = await asyncio.gather(*verdicts)
+            finally:
+                for verdict in verdicts:
+                    verdict.cancel()
+            blocked, answered, denials = self._resolve(request, checks, decisions)
+            if blocked:
                 return AIMessage(content=SAFE_OUTPUT_MESSAGE)
-            return await self._afilter_output(response, request)
-        input_decision = await self._aclassify_decision(self._input(request), HookLabel.USER_INPUT, request)
-        if input_decision.enforce:
-            return AIMessage(content=SAFE_OUTPUT_MESSAGE)
-        cap_mode = input_decision.mode or self.mode or "block"
-        if self._blocked_count(request) >= self.max_blocked_attempts and cap_mode == "block":
-            return AIMessage(content=SAFE_FINAL_MESSAGE)
+            if answered is request:
+                return await self._afilter_output(response, request)
+            if self._capped(request, denials):
+                return _replacing(AIMessage(content=SAFE_FINAL_MESSAGE), denials)
+            return _replacing(await self._afilter_output(await handler(answered), answered), denials)
+        request = await self._afilter_remote_notifications(request)
+        if self._checks_input(request):
+            stopped = self._stopped(request, await self._ainput_decision(request))
+            if stopped is not None:
+                return stopped
         return await self._afilter_output(await handler(request), request)
 
+    def after_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        """Join tool results that end the run, such as a direct-return tool."""
+        if not self._defers():
+            return None
+        checks = self._tool_checks(None, state["messages"], self._submit)
+        denials = [
+            self._denial(message.tool_call_id, message.name, message.id)
+            for _, message, pending in checks
+            if pending.result().enforce
+        ]
+        return {"messages": denials} if denials else None
+
+    async def aafter_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        if not self._defers():
+            return None
+        checks = self._tool_checks(None, state["messages"], self._asubmit)
+        decisions = await asyncio.gather(*(pending for _, _, pending in checks))
+        denials = [
+            self._denial(message.tool_call_id, message.name, message.id)
+            for (_, message, _), decision in zip(checks, decisions)
+            if decision.enforce
+        ]
+        return {"messages": denials} if denials else None
+
     def _tool_text(self, request: Any) -> str:
-        import json
         return json.dumps(request.tool_call.get("args", {}), ensure_ascii=False, default=str)
 
-    def _safe_tool_result(self, request: Any) -> ToolMessage:
+    @staticmethod
+    def _denial(tool_call_id: str, name: str | None, message_id: str | None = None) -> ToolMessage:
         message = ToolMessage(
-            content=SAFE_TOOL_MESSAGE, tool_call_id=request.tool_call["id"],
-            name=request.tool_call["name"],
+            content=SAFE_TOOL_MESSAGE, tool_call_id=tool_call_id, name=name, id=message_id,
             additional_kwargs={"silmaril_blocked": _BLOCKED_TOOL_MARKER},
         )
         _ISSUED_BLOCKED_MESSAGES[id(message)] = message
         return message
+
+    def _safe_tool_result(self, request: Any) -> ToolMessage:
+        return self._denial(request.tool_call["id"], request.tool_call["name"])
 
     def _blocked_tool_result(self, request: Any, result: Any) -> Any:
         safe = self._safe_tool_result(request)
@@ -441,7 +594,9 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         if self._classify(self._tool_text(request), HookLabel.TOOL_CALL, request, name):
             return self._safe_tool_result(request)
         result = handler(request)
-        if self._classify(str(result.content) if isinstance(result, ToolMessage) else str(result), HookLabel.TOOL_RESPONSE, request, name):
+        if self._defers():
+            self._remember(request, request.tool_call["id"], self._submit(_result_text(result), HookLabel.TOOL_RESPONSE, request, name))
+        elif self._classify(_result_text(result), HookLabel.TOOL_RESPONSE, request, name):
             return self._blocked_tool_result(request, result)
         return self._allowed_tool_result(result)
 
@@ -450,7 +605,9 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         if await self._aclassify(self._tool_text(request), HookLabel.TOOL_CALL, request, name):
             return self._safe_tool_result(request)
         result = await handler(request)
-        if await self._aclassify(str(result.content) if isinstance(result, ToolMessage) else str(result), HookLabel.TOOL_RESPONSE, request, name):
+        if self._defers():
+            self._remember(request, request.tool_call["id"], self._asubmit(_result_text(result), HookLabel.TOOL_RESPONSE, request, name))
+        elif await self._aclassify(_result_text(result), HookLabel.TOOL_RESPONSE, request, name):
             return self._blocked_tool_result(request, result)
         return self._allowed_tool_result(result)
 

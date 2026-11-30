@@ -23,6 +23,7 @@ from silmaril_security.sdk._pending import (
     snapshot,
     validate_limits,
 )
+from silmaril_security.sdk._verdicts import VerdictCache
 from silmaril_security.sdk.exceptions import (
     BatchFirewallBlockedException,
     FirewallBlockedException,
@@ -152,6 +153,7 @@ class AsyncFirewall:
         self._idle.set()
         self._close_task: asyncio.Task[None] | None = None
         self._pending = AsyncPendingVerdicts(max_concurrent, max_queued)
+        self._verdicts = VerdictCache()
 
     async def __aenter__(self) -> AsyncFirewall:
         self._ensure_client()

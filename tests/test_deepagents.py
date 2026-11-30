@@ -204,6 +204,7 @@ def test_warn_reports_without_replacing_content(monkeypatch):
     middleware = create_deepagents_middleware(fw, mode="warn", on_classify=events.append)
     request = _request([HumanMessage("unsafe")])
     assert middleware.wrap_model_call(request, lambda _: AIMessage("original output")).content == "original output"
+    fw.flush()
     assert events and all(event.blocked and event.mode == "warn" for event in events)
 
 
