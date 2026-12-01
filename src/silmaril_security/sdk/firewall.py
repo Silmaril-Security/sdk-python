@@ -10,7 +10,7 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from email.utils import parsedate_to_datetime
-from functools import cached_property, partial
+from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
 
@@ -515,6 +515,8 @@ class Firewall:
         self.on_classify = on_classify
         self.max_retries = max_retries
         self._session = session or requests.Session()
+        self._pending = PendingVerdicts(max_concurrent, max_queued)
+        self._verdicts = VerdictCache()
 
     def classify(
         self,
@@ -672,14 +674,6 @@ class Firewall:
         `RuntimeError` because that check is still running.
         """
         self._pending.drain()
-
-    @cached_property
-    def _pending(self) -> PendingVerdicts:
-        return PendingVerdicts(self.max_concurrent, self.max_queued)
-
-    @cached_property
-    def _verdicts(self) -> VerdictCache:
-        return VerdictCache()
 
     def as_langchain_handler(self, **options: Any) -> Any:
         """Create a synchronous LangChain callback handler."""

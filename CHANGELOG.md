@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.1
+
+- An async check returns its concurrency slot when its response arrives, before
+  `on_classify` runs. A callback that awaits `flush()` or `aclose()` no longer
+  holds the slot that independent queued checks need, so the drain finishes.
+- `Firewall` creates its classification queue when it is constructed, so
+  concurrent first calls on Python 3.12 and later share one queue, one
+  concurrency limit and one conversation order.
+
 ## 0.12.0
 
 - Make `parallel` behave the same across integrations. Deep Agents now runs
