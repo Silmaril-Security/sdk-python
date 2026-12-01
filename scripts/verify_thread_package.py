@@ -1,6 +1,7 @@
 """Exercise the installed distribution; run outside the source checkout."""
 
 import asyncio
+import json
 import sys
 from importlib.metadata import version
 
@@ -22,8 +23,8 @@ fw = Firewall(api_key="package-test", api_url="https://package.invalid/classify"
 payloads = []
 
 
-def classify(url, payload):
-    payloads.append(payload)
+def classify(url, body):
+    payloads.append(json.loads(body))
     return {"results": [{"action": "allow"}]}
 
 

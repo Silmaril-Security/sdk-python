@@ -585,7 +585,7 @@ def test_mode_less_response_preserves_absence():
 def test_requested_warn_is_preserved_when_legacy_backend_omits_mode(monkeypatch):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL, mode="warn")
 
-    monkeypatch.setattr(fw, "_post_json", lambda url, payload: v1("MALICIOUS"))
+    monkeypatch.setattr(fw, "_post_json", lambda url, body: v1("MALICIOUS"))
 
     result = fw.classify("attack")
 
@@ -1106,3 +1106,32 @@ def test_network_error_retries_then_raises(monkeypatch):
     with pytest.raises(requests.Timeout):
         fw.classify("hello")
     assert sleeps == [1]
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_fallback_resends_identical_body_despite_nested_metadata_mutation(batch):
+    nested = {"tags": ["first"]}
+    metadata = {"trace": nested}
+
+    class MutatingAdapter(RecordingAdapter):
+        def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+            nested["tags"].append("mutated")
+            return super().send(request, **kwargs)
+
+    adapter = MutatingAdapter([(404, "no such route"), (200, results(decision()))])
+    session = requests.Session()
+    session.mount("https://api.test.invalid/", adapter)
+    fw = Firewall(api_key="sk", api_url=TEST_API_URL, session=session)
+
+    if batch:
+        fw.classify_batch(["text"], metadata=[metadata], request_id="req-fixed")
+    else:
+        fw.classify("text", metadata=metadata, request_id="req-fixed")
+
+    first, fallback = adapter.requests
+    assert (first.url, fallback.url) == (V2_URL, TEST_API_URL)
+    assert first.body == fallback.body
+    sent = json.loads(fallback.body)
+    sent_metadata = sent["metadata"][0] if batch else sent["metadata"]
+    assert sent_metadata["trace"] == {"tags": ["first"]}
+    assert sent_metadata["silmaril"]["request_id"] == "req-fixed"

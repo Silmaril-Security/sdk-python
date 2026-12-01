@@ -19,8 +19,8 @@ def test_single_governance_wire_decision_and_legacy(monkeypatch):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL)
     payloads = []
 
-    def post(url, payload):
-        payloads.append(payload)
+    def post(url, body):
+        payloads.append(json.loads(body))
         if len(payloads) == 1:
             return results(governance_block(
                 {"action": "block", "policy_version": "v2", "rule_id": "rule-1"}))
@@ -71,7 +71,7 @@ async def test_async_batch_governance(monkeypatch):
 ])
 def test_invalid_resource_never_reaches_transport(monkeypatch, resource):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL)
-    def unexpected(url, payload):
+    def unexpected(url, body):
         pytest.fail("invalid canonical resource reached transport")
     monkeypatch.setattr(fw, "_post_json", unexpected)
     with pytest.raises(ValueError):
@@ -80,7 +80,8 @@ def test_invalid_resource_never_reaches_transport(monkeypatch, resource):
 
 def test_resource_deny_uses_producer_fields_not_caller_metadata(monkeypatch):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL)
-    def producer(url, payload):
+    def producer(url, body):
+        payload = json.loads(body)
         assert "agent" not in payload
         denied = payload.get("resource") == {"kind": "plugin", "id": "blocked-plugin"}
         governance = {"action": "block" if denied else "allow", "policy_version": "fixture"}

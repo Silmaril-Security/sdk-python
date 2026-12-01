@@ -730,18 +730,18 @@ class Firewall:
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
         decode = partial(_block_results, expected_length=expected_length, mode=mode, review=review)
+        body = json.dumps(payload)
         if not self._route.legacy:
             try:
-                return decode(self._post_json(self._route.v2_url, payload))
+                return decode(self._post_json(self._route.v2_url, body))
             except SilmarilApiError as error:
                 if error.status not in FALLBACK_STATUS_CODES:
                     raise
-        results = decode(self._post_json(self._route.v1_url, payload))
+        results = decode(self._post_json(self._route.v1_url, body))
         self._route.legacy = True
         return results
 
-    def _post_json(self, url: str, payload: dict[str, Any]) -> Any:
-        body = json.dumps(payload)
+    def _post_json(self, url: str, body: str) -> Any:
         max_retries = _retry_budget(self.max_retries)
         for attempt in range(max_retries + 1):
             try:

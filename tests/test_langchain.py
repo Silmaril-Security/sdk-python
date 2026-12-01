@@ -140,7 +140,7 @@ def test_langchain_requested_warn_survives_mode_less_response(monkeypatch):
     )
     handler = fw.as_langchain_handler()
 
-    monkeypatch.setattr(fw, "_post_json", lambda url, payload: results(model_block()))
+    monkeypatch.setattr(fw, "_post_json", lambda url, body: results(model_block()))
 
     handler.on_chat_model_start(
         serialized={},
