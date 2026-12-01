@@ -42,7 +42,7 @@ pip install silmaril-security-sdk
 For reproducible installs, pin a tagged release:
 
 ```sh
-pip install silmaril-security-sdk==0.12.0
+pip install silmaril-security-sdk==0.12.1
 ```
 
 Use a GitHub branch install only when you intentionally want the current branch
@@ -638,7 +638,10 @@ they were started, so parallel checks keep the backend sequence intact. That
 includes the Block-mode `output` check, which takes its turn in the same
 queue. `protect()` copies `metadata` when it is called, so later changes to
 that object do not reach a classification that is still waiting.
-`max_concurrent` bounds how many run at once. A background classification
+`max_concurrent` bounds how many are sent at once. An async check gives up
+its slot when its response arrives, before `on_classify` runs, so a callback
+that awaits `flush()` or `aclose()` does not hold back independent checks.
+A background classification
 retries once. It is dropped with a warning when its conversation already has
 `max_queued` unjoined checks, or when `max_concurrent * max_queued` background
 classifications are waiting across all conversations, including those without

@@ -20,6 +20,7 @@ from silmaril_security.sdk._pending import (
     AsyncPendingVerdicts,
     conversation_id,
     race,
+    release_slot,
     snapshot,
     validate_limits,
 )
@@ -583,6 +584,7 @@ class AsyncFirewall:
         return _effective_review(self.review, review)
 
     async def _fire_on_classify(self, event: ClassifyEvent) -> None:
+        release_slot()
         if self.on_classify is None:
             return
         try:

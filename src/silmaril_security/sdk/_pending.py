@@ -21,6 +21,7 @@ BACKGROUND_RETRIES = 1
 MAX_DEFERRED_SCOPES = 4096
 RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default=None)
 QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
+SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
 
 _Verdict = TypeVar("_Verdict")
 _Result = TypeVar("_Result")
@@ -41,6 +42,18 @@ def validate_limits(max_concurrent: int, max_queued: int) -> None:
         raise ValueError(f"Firewall: max_concurrent must be positive, got {max_concurrent}")
     if max_queued < 1:
         raise ValueError(f"Firewall: max_queued must be positive, got {max_queued}")
+
+
+def release_slot() -> None:
+    """Return a queued classification's send slot once its response has arrived.
+
+    Its ``on_classify`` callback then runs outside the concurrency limit, so a
+    callback that flushes or closes cannot hold the slot that independent
+    queued work needs to finish.
+    """
+    release = SLOT.get()
+    if release is not None:
+        release()
 
 
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
@@ -245,10 +258,21 @@ class AsyncPendingVerdicts:
         QUEUED.set(True)
         if previous is not None:
             await asyncio.wait({previous})
-        assert self._slots is not None
-        async with self._slots:
+        slots = self._slots
+        assert slots is not None
+        await slots.acquire()
+        held = True
+
+        def release() -> None:
+            nonlocal held
+            if held:
+                held = False
+                slots.release()
+
+        try:
             if verdict.done():
                 return
+            SLOT.set(release)
             sending = asyncio.ensure_future(call())
             link = asyncio.current_task()
             assert link is not None
@@ -269,6 +293,8 @@ class AsyncPendingVerdicts:
                 verdict.set_exception(sending.exception())
             else:
                 verdict.set_result(sending.result())
+        finally:
+            release()
 
     def _finish(
         self, done: asyncio.Task[None], conversation: str | None, background: bool

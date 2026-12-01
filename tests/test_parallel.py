@@ -15,6 +15,7 @@ from silmaril_security.sdk import (
     FirewallBlockedException,
     HookLabel,
 )
+from silmaril_security.sdk import firewall as firewall_module
 from silmaril_security.sdk._pending import RETRY_LIMIT
 from silmaril_security.sdk.firewall import _retry_budget
 
@@ -662,3 +663,61 @@ async def test_concurrent_callbacks_that_flush_do_not_wait_for_each_other(monkey
 
     assert sorted(flushed) == ["first", "second"]
     assert fw._pending._outstanding == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain", ["flush", "aclose"])
+async def test_callback_that_drains_frees_its_slot_for_independent_work(monkeypatch, drain):
+    drained = asyncio.Event()
+    sent: list[str] = []
+
+    async def classify(text, **options):
+        sent.append(text)
+        return verdict(mode=options.get("mode"))
+
+    async def drain_on_first(event: ClassifyEvent) -> None:
+        if event.text == "first":
+            await getattr(fw, drain)()
+            drained.set()
+
+    fw = AsyncFirewall(
+        api_key="sk", api_url=URL, mode="shadow", max_concurrent=1, on_classify=drain_on_first
+    )
+    monkeypatch.setattr(fw, "_classify_raw", classify)
+
+    async def operation() -> str:
+        return "answer"
+
+    await fw.protect(operation, text="first", metadata={"conversationId": "conversation-1"})
+    await fw.protect(operation, text="independent", metadata={"conversationId": "conversation-2"})
+    await asyncio.wait_for(drained.wait(), WAIT_SECONDS)
+    assert sent == ["first", "independent"]
+
+
+def test_concurrent_first_use_shares_one_queue(monkeypatch):
+    queues: list[object] = []
+    original = firewall_module.PendingVerdicts
+
+    def counted(*args, **kwargs):
+        queue = original(*args, **kwargs)
+        queues.append(queue)
+        return queue
+
+    monkeypatch.setattr(firewall_module, "PendingVerdicts", counted)
+    held = HeldClassification()
+    fw = _firewall(monkeypatch, held, mode="shadow", max_concurrent=1)
+    assert len(queues) == 1
+    start = threading.Barrier(2)
+
+    def protect(index: int) -> None:
+        start.wait(WAIT_SECONDS)
+        fw.protect(lambda: "answer", text=f"prompt-{index}")
+
+    threads = [threading.Thread(target=protect, args=(index,)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(WAIT_SECONDS)
+    held.release.set()
+    fw.flush()
+    assert queues == [fw._pending]

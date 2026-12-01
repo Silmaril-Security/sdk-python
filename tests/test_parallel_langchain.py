@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from held import WAIT_SECONDS, AsyncHeldClassification, HeldClassification
+from held import WAIT_SECONDS, AsyncHeldClassification, HeldClassification, verdict
 
 from silmaril_security.sdk import AsyncFirewall, Firewall, FirewallBlockedException, HookLabel
 
@@ -500,3 +500,29 @@ def test_full_stream_buffer_waits_for_pending_verdicts(monkeypatch):
 
     assert len(chunks) == 4
     assert pulled == [False, False, True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", [Firewall, AsyncFirewall])
+async def test_async_handler_callback_that_flushes_frees_its_slot(monkeypatch, client):
+    sent: list[str] = []
+    flushed = asyncio.Event()
+
+    async def classify(firewall, text, **options):
+        sent.append(text)
+        return verdict(mode=options.get("mode"))
+
+    async def flush_on_first(event) -> None:
+        if event.text == "first":
+            await handler.flush()
+            flushed.set()
+
+    monkeypatch.setattr("silmaril_security.sdk.langchain._async_classify_raw", classify)
+    fw = client(api_key="sk", api_url=URL, mode="shadow", max_concurrent=1)
+    handler = fw.as_async_langchain_handler(on_classify=flush_on_first)
+    for text in ("first", "second"):
+        messages = [[{"role": "user", "content": text}]]
+        await handler.on_chat_model_start(serialized={}, messages=messages, run_id=uuid4())
+
+    await asyncio.wait_for(flushed.wait(), WAIT_SECONDS)
+    assert sent == ["first", "second"]

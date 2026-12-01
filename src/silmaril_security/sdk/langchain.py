@@ -13,7 +13,12 @@ from functools import partial
 from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
-from silmaril_security.sdk._pending import AsyncPendingVerdicts, Deferred, conversation_id
+from silmaril_security.sdk._pending import (
+    AsyncPendingVerdicts,
+    Deferred,
+    conversation_id,
+    release_slot,
+)
 from silmaril_security.sdk._thread_identity import (
     ThreadRuns,
     reject_conversation_options,
@@ -460,6 +465,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
             await self._settle(run_id)
 
     async def _fire_on_classify(self, event: ClassifyEvent) -> None:
+        release_slot()
         if self.on_classify is None:
             return
         try:
