@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- Let queued async callbacks flush or close through child tasks.
+- Withdraw an enforcing check if its operation factory raises.
+- Treat asctime Retry-After dates as UTC.
+
 ## 1.0.0
 
 The SDK now calls `POST /v2/classify` and returns the Firewall decision instead
