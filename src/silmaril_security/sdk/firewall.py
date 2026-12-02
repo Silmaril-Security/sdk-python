@@ -9,6 +9,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
 from itertools import repeat
@@ -315,6 +316,9 @@ def _retry_after_seconds(value: str | None) -> float | None:
             when = parsedate_to_datetime(stripped)
         except (TypeError, ValueError):
             return None
+        if when.tzinfo is None:
+            # The obsolete asctime HTTP-date format omits its implicit UTC zone.
+            when = when.replace(tzinfo=timezone.utc)
         delay = when.timestamp() - time.time()
         return max(delay, 0.0)
     return float(seconds) if seconds >= 0 else None

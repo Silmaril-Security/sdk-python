@@ -504,7 +504,8 @@ async def test_concurrent_async_conversations_keep_their_order_within_the_in_fli
 
 
 @pytest.mark.asyncio
-async def test_close_from_a_callback_waits_for_independent_work_only(monkeypatch):
+@pytest.mark.parametrize("via_gather", [False, True])
+async def test_close_from_a_callback_waits_for_independent_work_only(monkeypatch, via_gather):
     releases = {"prompt": asyncio.Event(), "independent": asyncio.Event(), "answer": asyncio.Event()}
     started = {text: asyncio.Event() for text in releases}
     releases["prompt"].set()
@@ -517,7 +518,10 @@ async def test_close_from_a_callback_waits_for_independent_work_only(monkeypatch
 
     async def close_on_prompt(event: ClassifyEvent) -> None:
         if event.text == "prompt":
-            await fw.aclose()
+            if via_gather:
+                await asyncio.gather(fw.aclose(), fw.aclose())
+            else:
+                await fw.aclose()
             closed.set()
 
     fw = AsyncFirewall(api_key="sk", api_url=URL, mode="shadow", on_classify=close_on_prompt)
@@ -599,7 +603,8 @@ async def test_callback_close_during_a_close_started_elsewhere_does_not_deadlock
 
 
 @pytest.mark.asyncio
-async def test_flush_from_a_callback_does_not_hide_its_work_from_other_flushes(monkeypatch):
+@pytest.mark.parametrize("via_gather", [False, True])
+async def test_flush_from_a_callback_does_not_hide_its_work_from_other_flushes(monkeypatch, via_gather):
     held = AsyncHeldClassification()
     held.release.set()
     flushed_inside = asyncio.Event()
@@ -607,7 +612,10 @@ async def test_flush_from_a_callback_does_not_hide_its_work_from_other_flushes(m
 
     async def flush_then_keep_working(event: ClassifyEvent) -> None:
         if event.hook == HookLabel.USER_INPUT:
-            await fw.flush()
+            if via_gather:
+                await asyncio.gather(fw.flush(), fw.flush())
+            else:
+                await fw.flush()
             flushed_inside.set()
             await asyncio.wait_for(finish_callback.wait(), WAIT_SECONDS)
 
@@ -721,3 +729,20 @@ def test_concurrent_first_use_shares_one_queue(monkeypatch):
     held.release.set()
     fw.flush()
     assert queues == [fw._pending]
+
+@pytest.mark.asyncio
+async def test_async_protect_withdraws_check_when_operation_factory_raises(monkeypatch):
+    held = AsyncHeldClassification()
+    fw = _async_firewall(monkeypatch, held, mode="block")
+
+    def operation():
+        raise ValueError("could not create operation")
+
+    try:
+        with pytest.raises(ValueError, match="could not create operation"):
+            await fw.protect(operation, text="request")
+        await asyncio.wait_for(fw.flush(), WAIT_SECONDS)
+        assert not held.started.is_set()
+    finally:
+        held.release.set()
+        await fw.aclose()

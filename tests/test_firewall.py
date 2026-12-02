@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import Mock
@@ -35,7 +37,11 @@ from silmaril_security.sdk import (
     SilmarilApiError,
 )
 from silmaril_security.sdk._version import VERSION
-from silmaril_security.sdk.firewall import _MAX_ERROR_BODY_BYTES, _block_results
+from silmaril_security.sdk.firewall import (
+    _MAX_ERROR_BODY_BYTES,
+    _block_results,
+    _retry_after_seconds,
+)
 
 
 def test_constructor_requires_key_and_url():
@@ -1135,3 +1141,18 @@ def test_fallback_resends_identical_body_despite_nested_metadata_mutation(batch)
     sent_metadata = sent["metadata"][0] if batch else sent["metadata"]
     assert sent_metadata["trace"] == {"tags": ["first"]}
     assert sent_metadata["silmaril"]["request_id"] == "req-fixed"
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires a configurable process time zone")
+def test_asctime_retry_after_uses_utc_in_a_non_utc_process(monkeypatch):
+    original = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "PST8")
+    time.tzset()
+    try:
+        monkeypatch.setattr(time, "time", lambda: 784111772)
+        assert _retry_after_seconds("Sun Nov  6 08:49:37 1994") == 5
+    finally:
+        if original is None:
+            monkeypatch.delenv("TZ")
+        else:
+            monkeypatch.setenv("TZ", original)
+        time.tzset()

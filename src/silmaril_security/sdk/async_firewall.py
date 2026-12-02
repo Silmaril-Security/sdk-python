@@ -367,7 +367,12 @@ class AsyncFirewall:
                     background=True,
                 )
             return result
-        _, result = await race(pending, operation())
+        try:
+            running = operation()
+        except BaseException:
+            pending.cancel()
+            raise
+        _, result = await race(pending, running)
         if output is not None:
             await self._pending.submit(
                 partial(classify, output(result), hook=HookLabel.LLM_OUTPUT), conversation
