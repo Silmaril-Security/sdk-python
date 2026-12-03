@@ -26,6 +26,8 @@ class ClassifyRoute:
     @classmethod
     def from_api_url(cls, api_url: str) -> ClassifyRoute:
         url = urlsplit(api_url)
+        if url.scheme not in {"http", "https"} or not url.hostname:
+            raise ValueError("Firewall: api_url must be an absolute HTTP or HTTPS URL with a hostname")
         path = url.path.removesuffix("/")
         base = next(
             (path.removesuffix(suffix) for suffix in (_V2_PATH, _V1_PATH) if path.endswith(suffix)),

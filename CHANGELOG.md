@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.2
+
+- Reject classify API URLs without an HTTP or HTTPS scheme and hostname when
+  constructing either client.
+- Preserve synchronous batch observer and blocked-item attribution if callers
+  mutate the original input lists.
+- Document the 100-item limit per batch call. SDK batch behavior is unchanged.
+
 ## 1.0.1
 
 - Let queued async callbacks flush or close through child tasks.

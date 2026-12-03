@@ -566,10 +566,14 @@ class Firewall:
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)
+        # Observers can mutate the caller's inputs while we report the results.
+        sent_texts = list(texts)
+        sent_hooks = list(hooks) if hooks is not None else None
+        sent_tool_names = list(tool_names) if tool_names is not None else None
         results = self._classify_batch_raw(
-            texts,
-            hooks=hooks,
-            tool_names=tool_names,
+            sent_texts,
+            hooks=sent_hooks,
+            tool_names=sent_tool_names,
             metadata=metadata,
             governance=governance,
             request_id=request_id_value,
@@ -578,10 +582,11 @@ class Firewall:
         )
         blocked: list[BlockedBatchItem] = []
         for index, result in enumerate(results):
-            hook = hooks[index] if hooks is not None else None
-            tool_name = tool_names[index] if tool_names is not None else None
+            text = sent_texts[index]
+            hook = sent_hooks[index] if sent_hooks is not None else None
+            tool_name = sent_tool_names[index] if sent_tool_names is not None else None
             event = self._new_classify_event(
-                text=texts[index],
+                text=text,
                 hook=hook,
                 tool_name=tool_name,
                 result=result,
@@ -591,7 +596,7 @@ class Firewall:
                 blocked.append(
                     BlockedBatchItem(
                         index=index,
-                        text=texts[index],
+                        text=text,
                         hook=event.hook,
                         tool_name=tool_name,
                         result=result,
