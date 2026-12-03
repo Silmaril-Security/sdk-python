@@ -125,7 +125,8 @@ fw = Firewall(
 ### API versions
 
 The SDK calls `POST /v2/classify` and needs no configuration change to do so.
-It takes the configured `api_url`, removes a trailing slash and a final
+The configured `api_url` must be an absolute HTTP or HTTPS URL with a hostname.
+The SDK removes a trailing slash and a final
 `/v2/classify` or `/classify` path, keeps any query string, and appends
 `/v2/classify`. A URL that ends in `/classify`, a URL that ends in
 `/v2/classify`, and a bare base URL all reach the same endpoint, and a path
@@ -595,7 +596,9 @@ multiple items does not connect them into a sequence.
 
 ## Batch Classification
 
-Use `classify_batch()` to classify multiple independent texts in one round-trip:
+The Firewall API accepts up to 100 independent texts per `classify_batch()`
+call. For larger inputs, split the texts and their per-item arguments across
+calls; the SDK does not split batches automatically.
 
 ```python
 from silmaril_security.sdk import BatchFirewallBlockedException, HookLabel

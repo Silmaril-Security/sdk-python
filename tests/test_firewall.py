@@ -662,6 +662,59 @@ def test_classify_batch_wire_shape_and_block_error(monkeypatch):
     assert all("chunk_count" not in item["silmaril"] for item in body["metadata"])
 
 
+@pytest.mark.parametrize("mutation", ["observer-clears", "observer-replaces", "transport-clears"])
+def test_classify_batch_preserves_attribution_when_caller_mutates_inputs(monkeypatch, mutation):
+    texts = ["first", "second", "third"]
+    hooks = [HookLabel.USER_INPUT, "tool_response", HookLabel.LLM_OUTPUT]
+    tool_names = ["chat", None, "formatter"]
+    events: list[ClassifyEvent] = []
+
+    def mutate() -> None:
+        clear = mutation != "observer-replaces"
+        texts[:] = [] if clear else ["changed"] * 3
+        hooks[:] = [] if clear else [HookLabel.USER_INPUT] * 3
+        tool_names[:] = [] if clear else ["changed"] * 3
+
+    def observe(event: ClassifyEvent) -> None:
+        events.append(event)
+        if len(events) == 1 and mutation.startswith("observer-"):
+            mutate()
+
+    def fake_post(*_args: Any, **_kwargs: Any) -> FakeResponse:
+        if mutation == "transport-clears":
+            mutate()
+        return FakeResponse(
+            200, results(model_block(model_id="first-model"), decision(), model_block())
+        )
+
+    fw = Firewall(api_key="sk", api_url=TEST_API_URL, on_classify=observe)
+    monkeypatch.setattr(fw._session, "post", fake_post)
+
+    with pytest.raises(BatchFirewallBlockedException) as exc_info:
+        fw.classify_batch(texts, hooks=hooks, tool_names=tool_names)
+
+    expected_attribution = [
+        ("first", HookLabel.USER_INPUT, "chat"),
+        ("second", HookLabel.TOOL_RESPONSE, None),
+        ("third", HookLabel.LLM_OUTPUT, "formatter"),
+    ]
+    assert [(event.text, event.hook, event.tool_name) for event in events] == expected_attribution
+    expected_results = [
+        BlockResult(action="block", source="model", model_id="first-model"),
+        BlockResult(action="allow"),
+        BlockResult(action="block", source="model"),
+    ]
+    assert [event.result for event in events] == expected_results
+    assert exc_info.value.results == expected_results
+    assert [
+        (item.index, item.text, item.hook, item.tool_name, item.result)
+        for item in exc_info.value.blocked
+    ] == [
+        (0, *expected_attribution[0], expected_results[0]),
+        (2, *expected_attribution[2], expected_results[2]),
+    ]
+
+
 def test_single_blocked_batch_item_message_carries_evidence(monkeypatch):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL)
     monkeypatch.setattr(

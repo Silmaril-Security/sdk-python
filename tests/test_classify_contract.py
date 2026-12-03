@@ -95,7 +95,9 @@ def connect(
     options = {"api_key": "sk-contract", "api_url": api_url, "max_retries": 0, **options}
     if kind == "sync":
         session = requests.Session()
-        session.mount(ORIGIN, RuntimeAdapter(responses, runtime))
+        adapter = RuntimeAdapter(responses, runtime)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
         runtime.client = Firewall(session=session, **options)
         return runtime
 
@@ -246,21 +248,46 @@ def test_endpoints_derive_from_the_configured_url(api_url, base, query):
     assert AsyncFirewall(api_key="sk", api_url=api_url).api_url == api_url
 
 
+@pytest.mark.parametrize("client", [Firewall, AsyncFirewall])
+@pytest.mark.parametrize(
+    "api_url",
+    [
+        "api.test.invalid/classify",
+        "//api.test.invalid/classify",
+        "ftp://api.test.invalid/classify",
+        "https:///classify",
+        "https://:8443/classify",
+        "https://user@/classify",
+    ],
+)
+def test_clients_reject_invalid_api_urls_at_construction(client, api_url):
+    with pytest.raises(ValueError, match="api_url must be an absolute HTTP or HTTPS URL"):
+        client(api_key="sk", api_url=api_url)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize(
-    "api_url",
-    [f"{ORIGIN}/alpha", f"{ORIGIN}/alpha/classify", f"{ORIGIN}/alpha/v2/classify/?tenant=alpha"],
+    ("api_url", "base", "query"),
+    [
+        (f"{ORIGIN}/alpha", f"{ORIGIN}/alpha", ""),
+        (f"{ORIGIN}/alpha/classify", f"{ORIGIN}/alpha", ""),
+        (f"{ORIGIN}/alpha/v2/classify/?tenant=alpha", f"{ORIGIN}/alpha", "?tenant=alpha"),
+        (
+            "http://127.0.0.1:8080/a%2Fb/v2/classify/?tenant=a%2Fb&stage=dev",
+            "http://127.0.0.1:8080/a%2Fb",
+            "?tenant=a%2Fb&stage=dev",
+        ),
+    ],
 )
-async def test_clients_call_the_derived_endpoints(kind, api_url):
-    query = "?tenant=alpha" if "?" in api_url else ""
+async def test_clients_call_the_derived_endpoints(kind, api_url, base, query):
     runtime = connect(kind, [(404, "{}"), (200, v1())], api_url=api_url)
 
     await runtime.call("classify", "hello")
 
     assert runtime.urls == [
-        f"{ORIGIN}/alpha/v2/classify{query}",
-        f"{ORIGIN}/alpha/classify{query}",
+        f"{base}/v2/classify{query}",
+        f"{base}/classify{query}",
     ]
 
 
