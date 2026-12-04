@@ -237,6 +237,10 @@ async def test_clients_return_every_case_whichever_path_answers(kind, case, resp
         (f"{ORIGIN}/alpha/classify/?path=/classify", f"{ORIGIN}/alpha", "?path=/classify"),
         ("https://api.test.invalid:8443/prod/classify", "https://api.test.invalid:8443/prod", ""),
         ("http://127.0.0.1:8080", "http://127.0.0.1:8080", ""),
+        ("https://[::1]/alpha/classify", "https://[::1]/alpha", ""),
+        ("https://[::1]:8443/classify?tenant=alpha", "https://[::1]:8443", "?tenant=alpha"),
+        ("HTTPS://api.test.invalid:65535/classify", "https://api.test.invalid:65535", ""),
+        ("https://api.test.invalid:/classify", "https://api.test.invalid:", ""),
     ],
 )
 def test_endpoints_derive_from_the_configured_url(api_url, base, query):
@@ -258,6 +262,14 @@ def test_endpoints_derive_from_the_configured_url(api_url, base, query):
         "https:///classify",
         "https://:8443/classify",
         "https://user@/classify",
+        "https://api.test.invalid:abc/classify",
+        "https://api.test.invalid:0/classify",
+        "https://api.test.invalid:65536/classify",
+        "https://api.test.invalid:-1/classify",
+        "https://api.test.invalid: 443/classify",
+        "https://[::1]:abc/classify",
+        "https://[::1]:0/classify",
+        "https://[::1/classify",
     ],
 )
 def test_clients_reject_invalid_api_urls_at_construction(client, api_url):
