@@ -125,7 +125,8 @@ fw = Firewall(
 ### API versions
 
 The SDK calls `POST /v2/classify` and needs no configuration change to do so.
-The configured `api_url` must be an absolute HTTP or HTTPS URL with a hostname.
+The configured `api_url` must be an absolute HTTP or HTTPS URL with a hostname and, if it names a port, a port
+from 1 to 65535.
 The SDK removes a trailing slash and a final
 `/v2/classify` or `/classify` path, keeps any query string, and appends
 `/v2/classify`. A URL that ends in `/classify`, a URL that ends in

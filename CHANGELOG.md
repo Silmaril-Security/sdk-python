@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.3
+
+- Reject classify API URLs whose explicit port is nonnumeric, zero, or above
+  65535 when constructing either client. IPv6 hosts, path prefixes, and query
+  strings are unchanged.
+
 ## 1.0.2
 
 - Reject classify API URLs without an HTTP or HTTPS scheme and hostname when

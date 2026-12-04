@@ -25,9 +25,19 @@ class ClassifyRoute:
 
     @classmethod
     def from_api_url(cls, api_url: str) -> ClassifyRoute:
-        url = urlsplit(api_url)
+        message = (
+            "Firewall: api_url must be an absolute HTTP or HTTPS URL with a hostname "
+            "and, if given, a port from 1 to 65535"
+        )
+        try:
+            url = urlsplit(api_url)
+            port = url.port  # parsed by urllib, so IPv6 colons are never mistaken for a port
+        except ValueError as error:
+            raise ValueError(message) from error
         if url.scheme not in {"http", "https"} or not url.hostname:
-            raise ValueError("Firewall: api_url must be an absolute HTTP or HTTPS URL with a hostname")
+            raise ValueError(message)
+        if port == 0:
+            raise ValueError(message)
         path = url.path.removesuffix("/")
         base = next(
             (path.removesuffix(suffix) for suffix in (_V2_PATH, _V1_PATH) if path.endswith(suffix)),
