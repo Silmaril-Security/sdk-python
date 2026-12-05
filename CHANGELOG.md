@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.4
+
+- Preserve configured API URL query parameters with a custom async HTTPX client.
+
 ## 1.0.3
 
 - Reject classify API URLs whose explicit port is nonnumeric, zero, or above
