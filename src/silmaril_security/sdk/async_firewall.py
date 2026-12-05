@@ -481,6 +481,11 @@ class AsyncFirewall:
     def _build_request(
         self, client: httpx.AsyncClient, url: str | httpx.URL, **body: Any
     ) -> httpx.Request:
+        # HTTPX replaces a URL's query with client-level params unless the URL
+        # query is supplied as request params. Let public build_request() merge
+        # them so URL values win on collisions and repeated values are retained.
+        if getattr(client, "params", None):
+            body["params"] = self._httpx.URL(url).params
         return client.build_request(
             "POST",
             url,
