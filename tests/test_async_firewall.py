@@ -954,6 +954,93 @@ async def test_body_read_error_is_retried_and_then_succeeds(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_custom_client_params_preserve_url_query_for_retries_and_fallback(monkeypatch):
+    seen: list[httpx.Request] = []
+    path_attempts: dict[str, int] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path_attempts[request.url.path] = path_attempts.get(request.url.path, 0) + 1
+        if path_attempts[request.url.path] == 1:
+            return httpx.Response(503, request=request)
+        if request.url.path.endswith("/v2/classify"):
+            return httpx.Response(404, request=request)
+        return response(request)
+
+    async def no_sleep(attempt: int, retry_after: str | None) -> None:
+        return None
+
+    api_url = (
+        f"{TEST_API_URL}?collision=url&repeat=url-one&repeat=url-two&url-only=present"
+    )
+    client_params = [
+        ("client-only", "present"),
+        ("collision", "client"),
+        ("repeat", "client-one"),
+        ("repeat", "client-two"),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle),
+        params=client_params,
+    ) as client:
+        fw = AsyncFirewall(
+            api_key="sk",
+            api_url=api_url,
+            http_client=client,
+            max_retries=1,
+        )
+        monkeypatch.setattr(fw, "_sleep_before_retry", no_sleep)
+
+        result = await fw.classify("preserve query", request_id="req-query")
+
+    assert result.action == "allow"
+    assert [request.url.path for request in seen] == [
+        "/v2/classify",
+        "/v2/classify",
+        "/classify",
+        "/classify",
+    ]
+    expected_params = [
+        ("client-only", "present"),
+        ("collision", "url"),
+        ("repeat", "url-one"),
+        ("repeat", "url-two"),
+        ("url-only", "present"),
+    ]
+    assert [request.url.params.multi_items() for request in seen] == [expected_params] * 4
+    assert len({request.content for request in seen}) == 1
+
+
+@pytest.mark.asyncio
+async def test_build_request_keeps_httpx_relative_and_query_semantics():
+    fw = AsyncFirewall(api_key="sk", api_url=TEST_API_URL)
+
+    async with httpx.AsyncClient(
+        base_url="https://client.test/root/",
+        params={"client-only": "present", "collision": "client"},
+    ) as client:
+        request = fw._build_request(
+            client,
+            "relative?collision=url&repeat=one&repeat=two",
+            json={"text": "hello"},
+        )
+
+    assert str(request.url) == (
+        "https://client.test/root/relative"
+        "?client-only=present&collision=url&repeat=one&repeat=two"
+    )
+
+    async with httpx.AsyncClient(base_url="https://client.test/root/") as client:
+        request = fw._build_request(
+            client,
+            "relative?opaque=a%2Fb&flag&empty=",
+            json={"text": "hello"},
+        )
+
+    assert request.url.raw_path == b"/root/relative?opaque=a%2Fb&flag&empty="
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
 async def test_retries_resend_identical_body_despite_nested_metadata_mutation(batch, monkeypatch):
     seen: list[httpx.Request] = []
