@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.5
+
+- Retry interrupted HTTP error response bodies in the synchronous client under the existing transport retry policy.
+
 ## 1.0.4
 
 - Preserve configured API URL query parameters with a custom async HTTPX client.

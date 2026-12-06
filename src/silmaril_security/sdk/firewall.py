@@ -343,6 +343,14 @@ def _read_capped_error_body(response: Any, limit: int = _MAX_ERROR_BODY_BYTES) -
                     break
             return b"".join(chunks).decode("utf-8", errors="replace")
         return str(response.text)[:limit]
+    except (
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.ContentDecodingError,
+        requests.exceptions.Timeout,
+    ):
+        # A broken response stream follows the same retry policy as a failed send.
+        raise
     except Exception:
         return ""
 
