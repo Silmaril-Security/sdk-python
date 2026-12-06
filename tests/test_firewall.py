@@ -1046,9 +1046,10 @@ def _interrupted_body() -> Iterator[bytes]:
     raise requests.exceptions.ChunkedEncodingError("response interrupted")
 
 
-def test_body_read_error_is_retried_and_then_succeeds(monkeypatch):
+@pytest.mark.parametrize("status", [200, 400])
+def test_body_read_error_is_retried_and_then_succeeds(monkeypatch, status):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL, max_retries=1)
-    interrupted = _streamed_response(200, _interrupted_body())
+    interrupted = _streamed_response(status, _interrupted_body())
     success = _streamed_response(200, iter([json.dumps(results(decision())).encode()]))
     post = Mock(side_effect=[interrupted, success])
     sleeps: list[float] = []
@@ -1062,13 +1063,15 @@ def test_body_read_error_is_retried_and_then_succeeds(monkeypatch):
 
     assert fw.classify("hello").action == "allow"
     assert post.call_count == 2
+    assert post.call_args_list[0] == post.call_args_list[1]
     assert sleeps == [1]
     success.raw.release_conn.assert_called_once_with()
 
 
-def test_body_read_error_exhausts_retry_budget_and_closes_response(monkeypatch):
+@pytest.mark.parametrize("status", [200, 400])
+def test_body_read_error_exhausts_retry_budget_and_closes_response(monkeypatch, status):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL, max_retries=1)
-    responses = [_streamed_response(200, _interrupted_body()) for _ in range(2)]
+    responses = [_streamed_response(status, _interrupted_body()) for _ in range(2)]
     post = Mock(side_effect=responses)
     sleeps: list[float] = []
     monkeypatch.setattr(fw._session, "post", post)
@@ -1100,20 +1103,24 @@ def test_invalid_success_json_is_not_retried_and_response_is_closed(monkeypatch)
 
 
 def test_api_error_on_non_retryable_status(monkeypatch):
-    fw = Firewall(api_key="sk", api_url=TEST_API_URL)
-
-    def fake_post(url: str, **kwargs: Any) -> FakeResponse:
-        return FakeResponse(401, "bad key", reason="Unauthorized")
-
-    monkeypatch.setattr(fw._session, "post", fake_post)
+    fw = Firewall(api_key="sk", api_url=TEST_API_URL, max_retries=1)
+    response = _streamed_response(400, iter([b"invalid input"]))
+    response.reason = "Bad Request"
+    post = Mock(return_value=response)
+    sleeps: list[float] = []
+    monkeypatch.setattr(fw._session, "post", post)
+    monkeypatch.setattr("silmaril_security.sdk.firewall.time.sleep", sleeps.append)
 
     with pytest.raises(SilmarilApiError) as exc_info:
         fw.classify("hello")
 
-    assert exc_info.value.status == 401
-    assert exc_info.value.status_text == "Unauthorized"
-    assert exc_info.value.body == "bad key"
-    assert "bad key" not in str(exc_info.value)
+    post.assert_called_once()
+    assert sleeps == []
+    response.raw.release_conn.assert_called_once_with()
+    assert exc_info.value.status == 400
+    assert exc_info.value.status_text == "Bad Request"
+    assert exc_info.value.body == "invalid input"
+    assert "invalid input" not in str(exc_info.value)
 
 
 def test_api_error_on_redirect_status(monkeypatch):
