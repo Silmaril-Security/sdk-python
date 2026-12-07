@@ -519,6 +519,7 @@ class AsyncFirewall:
                     stream=True,
                     follow_redirects=False,
                 )
+                fallback_status = is_v2_attempt and is_fallback_status(response.status_code)
                 try:
                     if (
                         response.status_code in _RETRYABLE_STATUS_CODES
@@ -534,7 +535,7 @@ class AsyncFirewall:
                                 response, self._httpx.HTTPError
                             )
                         except self._httpx.HTTPError:
-                            if is_v2_attempt and is_fallback_status(response.status_code):
+                            if fallback_status:
                                 error_body = ""
                             else:
                                 raise
@@ -546,7 +547,11 @@ class AsyncFirewall:
                     else:
                         await response.aread()
                 finally:
-                    await response.aclose()
+                    try:
+                        await response.aclose()
+                    except self._httpx.HTTPError:
+                        if not fallback_status:
+                            raise
             except self._httpx.HTTPError:
                 if attempt < max_retries:
                     await self._sleep_before_retry(attempt, None)

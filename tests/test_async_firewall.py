@@ -918,8 +918,9 @@ async def test_cancelled_aclose_waiter_during_client_close_still_closes_once(mon
 
 
 class InterruptedErrorBody(httpx.AsyncByteStream):
-    def __init__(self, error: BaseException) -> None:
+    def __init__(self, error: BaseException, *, fail_close: bool = False) -> None:
         self.error = error
+        self.fail_close = fail_close
         self.closed = False
 
     async def __aiter__(self) -> Any:
@@ -928,12 +929,15 @@ class InterruptedErrorBody(httpx.AsyncByteStream):
 
     async def aclose(self) -> None:
         self.closed = True
+        if self.fail_close:
+            raise httpx.ReadError("close broke")
 
 
 @pytest.mark.asyncio
-async def test_interrupted_v2_compatibility_body_falls_back_without_retry(monkeypatch):
+@pytest.mark.parametrize("fail_close", [False, True])
+async def test_interrupted_v2_compatibility_body_falls_back_without_retry(monkeypatch, fail_close):
     seen: list[httpx.Request] = []
-    interrupted = InterruptedErrorBody(httpx.ReadError("stream broke"))
+    interrupted = InterruptedErrorBody(httpx.ReadError("stream broke"), fail_close=fail_close)
     sleeps: list[tuple[int, str | None]] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -964,9 +968,10 @@ async def test_interrupted_v2_compatibility_body_falls_back_without_retry(monkey
 
 
 @pytest.mark.asyncio
-async def test_compatibility_body_cancellation_remains_cancellation():
+@pytest.mark.parametrize("fail_close", [False, True])
+async def test_compatibility_body_cancellation_remains_cancellation(fail_close):
     seen: list[httpx.Request] = []
-    cancelled = InterruptedErrorBody(asyncio.CancelledError())
+    cancelled = InterruptedErrorBody(asyncio.CancelledError(), fail_close=fail_close)
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append(request)
