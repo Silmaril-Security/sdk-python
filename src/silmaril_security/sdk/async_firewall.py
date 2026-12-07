@@ -13,7 +13,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
-from silmaril_security.sdk._classify_contract import FALLBACK_STATUS_CODES, ClassifyRoute
+from silmaril_security.sdk._classify_contract import ClassifyRoute, is_fallback_status
 from silmaril_security.sdk._pending import (
     DEFAULT_MAX_CONCURRENT,
     DEFAULT_MAX_QUEUED,
@@ -469,7 +469,7 @@ class AsyncFirewall:
                 try:
                     return decode(await self._post_json(client, request))
                 except SilmarilApiError as error:
-                    if error.status not in FALLBACK_STATUS_CODES:
+                    if not is_fallback_status(error.status):
                         raise
                 request = self._build_request(client, self._route.v1_url, content=request.content)
             results = decode(await self._post_json(client, request))
@@ -496,6 +496,13 @@ class AsyncFirewall:
 
     async def _post_json(self, client: httpx.AsyncClient, first_request: httpx.Request) -> Any:
         max_retries = _retry_budget(self.max_retries)
+        v2_url = self._httpx.URL(self._route.v2_url)
+        is_v2_attempt = (
+            first_request.url.scheme,
+            first_request.url.host,
+            first_request.url.port,
+            first_request.url.path,
+        ) == (v2_url.scheme, v2_url.host, v2_url.port, v2_url.path)
         for attempt in range(max_retries + 1):
             request = (
                 first_request
@@ -512,6 +519,7 @@ class AsyncFirewall:
                     stream=True,
                     follow_redirects=False,
                 )
+                fallback_status = is_v2_attempt and is_fallback_status(response.status_code)
                 try:
                     if (
                         response.status_code in _RETRYABLE_STATUS_CODES
@@ -522,9 +530,15 @@ class AsyncFirewall:
                     elif response.status_code >= 300:
                         # Read the error body as a capped stream so an oversized
                         # response is never buffered in full just to be truncated.
-                        error_body = await _aread_capped_error_body(
-                            response, self._httpx.HTTPError
-                        )
+                        try:
+                            error_body = await _aread_capped_error_body(
+                                response, self._httpx.HTTPError
+                            )
+                        except self._httpx.HTTPError:
+                            if fallback_status:
+                                error_body = ""
+                            else:
+                                raise
                         raise SilmarilApiError(
                             status=response.status_code,
                             status_text=response.reason_phrase,
@@ -533,7 +547,11 @@ class AsyncFirewall:
                     else:
                         await response.aread()
                 finally:
-                    await response.aclose()
+                    try:
+                        await response.aclose()
+                    except self._httpx.HTTPError:
+                        if not fallback_status:
+                            raise
             except self._httpx.HTTPError:
                 if attempt < max_retries:
                     await self._sleep_before_retry(attempt, None)

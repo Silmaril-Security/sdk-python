@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from wire import TEST_API_URL, V2_URL, decision, governance_block, model_block, results
+from wire import TEST_API_URL, V2_URL, decision, governance_block, model_block, results, v1
 
 from silmaril_security.sdk import (
     AsyncFirewall,
@@ -917,6 +917,80 @@ async def test_cancelled_aclose_waiter_during_client_close_still_closes_once(mon
         await fw.classify("after close")
 
 
+class InterruptedErrorBody(httpx.AsyncByteStream):
+    def __init__(self, error: BaseException, *, fail_close: bool = False) -> None:
+        self.error = error
+        self.fail_close = fail_close
+        self.closed = False
+
+    async def __aiter__(self) -> Any:
+        yield b"partial"
+        raise self.error
+
+    async def aclose(self) -> None:
+        self.closed = True
+        if self.fail_close:
+            raise httpx.ReadError("close broke")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_close", [False, True])
+async def test_interrupted_v2_compatibility_body_falls_back_without_retry(monkeypatch, fail_close):
+    seen: list[httpx.Request] = []
+    interrupted = InterruptedErrorBody(httpx.ReadError("stream broke"), fail_close=fail_close)
+    sleeps: list[tuple[int, str | None]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/v2/classify"):
+            return httpx.Response(404, request=request, stream=interrupted)
+        return httpx.Response(200, request=request, json=v1())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        fw = AsyncFirewall(
+            api_key="sk",
+            api_url=TEST_API_URL,
+            http_client=client,
+            max_retries=1,
+        )
+
+        async def record_sleep(attempt: int, retry_after: str | None) -> None:
+            sleeps.append((attempt, retry_after))
+
+        monkeypatch.setattr(fw, "_sleep_before_retry", record_sleep)
+        result = await fw.classify("fallback")
+
+    assert result.action == "allow"
+    assert [request.url.path for request in seen] == ["/v2/classify", "/classify"]
+    assert seen[0].content == seen[1].content
+    assert sleeps == []
+    assert interrupted.closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_close", [False, True])
+async def test_compatibility_body_cancellation_remains_cancellation(fail_close):
+    seen: list[httpx.Request] = []
+    cancelled = InterruptedErrorBody(asyncio.CancelledError(), fail_close=fail_close)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(404, request=request, stream=cancelled)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        fw = AsyncFirewall(
+            api_key="sk",
+            api_url=TEST_API_URL,
+            http_client=client,
+            max_retries=1,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await fw.classify("cancelled")
+
+    assert [request.url.path for request in seen] == ["/v2/classify"]
+    assert cancelled.closed is True
+
+
 @pytest.mark.asyncio
 async def test_body_read_error_is_retried_and_then_succeeds(monkeypatch):
     attempts = 0
@@ -1179,6 +1253,7 @@ async def test_retry_after_error_body_close_failure_resends_original_body(batch,
 @pytest.mark.asyncio
 async def test_error_body_read_failure_follows_transport_retry_policy(monkeypatch):
     attempts = 0
+    paths: list[str] = []
 
     async def failing_error_body() -> Any:
         yield b"partial"
@@ -1187,8 +1262,9 @@ async def test_error_body_read_failure_follows_transport_retry_policy(monkeypatc
     def handle(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
+        paths.append(request.url.path)
         if attempts == 1:
-            return httpx.Response(403, request=request, content=failing_error_body())
+            return httpx.Response(400, request=request, content=failing_error_body())
         return response(request)
 
     async def no_sleep(attempt: int, retry_after: str | None) -> None:
@@ -1206,9 +1282,11 @@ async def test_error_body_read_failure_follows_transport_retry_policy(monkeypatc
         result = await asyncio.wait_for(retrying.classify("error body fails once"), timeout=1)
 
         assert attempts == 2
+        assert paths == ["/v2/classify", "/v2/classify"]
         assert result.action == "allow"
 
         attempts = 0
+        paths.clear()
         exhausted = AsyncFirewall(
             api_key="sk",
             api_url=TEST_API_URL,
@@ -1219,6 +1297,7 @@ async def test_error_body_read_failure_follows_transport_retry_policy(monkeypatc
             await exhausted.classify("error body always fails")
 
     assert attempts == 1
+    assert paths == ["/v2/classify"]
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,11 @@ _V1_PATH = "/classify"
 _MODEL_LABELS = ("BENIGN", "MALICIOUS")
 
 
+def is_fallback_status(status: int) -> bool:
+    """Return whether a v2 response indicates that the legacy route is required."""
+    return status in FALLBACK_STATUS_CODES
+
+
 @dataclass
 class ClassifyRoute:
     """Endpoints derived from a configured URL and the version its runtime answers."""

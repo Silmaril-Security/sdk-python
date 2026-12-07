@@ -1046,6 +1046,23 @@ def _interrupted_body() -> Iterator[bytes]:
     raise requests.exceptions.ChunkedEncodingError("response interrupted")
 
 
+def test_interrupted_v2_compatibility_body_falls_back_without_retry(monkeypatch):
+    fw = Firewall(api_key="sk", api_url=TEST_API_URL, max_retries=1)
+    interrupted = _streamed_response(404, _interrupted_body())
+    success = _streamed_response(200, iter([json.dumps(v1()).encode()]))
+    post = Mock(side_effect=[interrupted, success])
+    sleeps: list[float] = []
+    monkeypatch.setattr(fw._session, "post", post)
+    monkeypatch.setattr("silmaril_security.sdk.firewall.time.sleep", sleeps.append)
+
+    assert fw.classify("hello").action == "allow"
+    assert [call.args[0] for call in post.call_args_list] == [V2_URL, TEST_API_URL]
+    assert post.call_args_list[0].kwargs["data"] == post.call_args_list[1].kwargs["data"]
+    assert sleeps == []
+    interrupted.raw.close.assert_called_once_with()
+    success.raw.release_conn.assert_called_once_with()
+
+
 @pytest.mark.parametrize("status", [200, 400])
 def test_body_read_error_is_retried_and_then_succeeds(monkeypatch, status):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL, max_retries=1)
