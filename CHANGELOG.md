@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6
+
+- Fall back to the legacy classify route when a version 2 compatibility response
+  body is interrupted, while preserving ordinary transport retry behavior.
+
 ## 1.0.5
 
 - Retry interrupted HTTP error response bodies in the synchronous client under the existing transport retry policy.

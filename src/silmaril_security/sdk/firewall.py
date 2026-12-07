@@ -19,9 +19,9 @@ from uuid import uuid4
 import requests
 
 from silmaril_security.sdk._classify_contract import (
-    FALLBACK_STATUS_CODES,
     ClassifyRoute,
     adapt_v1_response,
+    is_fallback_status,
     is_v2_response,
     v1_items,
 )
@@ -752,7 +752,7 @@ class Firewall:
             try:
                 return decode(self._post_json(self._route.v2_url, body))
             except SilmarilApiError as error:
-                if error.status not in FALLBACK_STATUS_CODES:
+                if not is_fallback_status(error.status):
                     raise
         results = decode(self._post_json(self._route.v1_url, body))
         self._route.legacy = True
@@ -777,7 +777,16 @@ class Firewall:
                     if response.status_code < 300:
                         return response.json()
                     if response.status_code not in _RETRYABLE_STATUS_CODES or attempt == max_retries:
-                        error_body = _read_capped_error_body(response)
+                        try:
+                            error_body = _read_capped_error_body(response)
+                        except requests.RequestException:
+                            if (
+                                url == self._route.v2_url
+                                and is_fallback_status(response.status_code)
+                            ):
+                                error_body = ""
+                            else:
+                                raise
                         raise SilmarilApiError(
                             status=response.status_code,
                             status_text=getattr(response, "reason", "") or "",
