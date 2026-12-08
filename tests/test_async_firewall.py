@@ -719,6 +719,8 @@ async def test_aclose_inside_active_request_raises_and_leaves_owned_pool_open(mo
     close_errors: list[str] = []
 
     async def close_during_retry(attempt: int, retry_after: str | None) -> None:
+        nested = await fw.classify("nested request")
+        assert nested.action == "allow"
         with pytest.raises(RuntimeError, match="active classification") as exc_info:
             await fw.aclose()
         close_errors.append(str(exc_info.value))
@@ -728,7 +730,7 @@ async def test_aclose_inside_active_request_raises_and_leaves_owned_pool_open(mo
     result = await asyncio.wait_for(fw.classify("retry then succeed"), timeout=1)
 
     assert result.action == "allow"
-    assert attempts == ["retry then succeed", "retry then succeed"]
+    assert attempts == ["retry then succeed", "nested request", "retry then succeed"]
     assert len(close_errors) == 1
     assert fw._closing is False
     assert fw._client.is_closed is False
@@ -968,14 +970,15 @@ async def test_interrupted_v2_compatibility_body_falls_back_without_retry(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 404])
 @pytest.mark.parametrize("fail_close", [False, True])
-async def test_compatibility_body_cancellation_remains_cancellation(fail_close):
+async def test_interrupted_body_cancellation_remains_cancellation(status, fail_close):
     seen: list[httpx.Request] = []
     cancelled = InterruptedErrorBody(asyncio.CancelledError(), fail_close=fail_close)
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(404, request=request, stream=cancelled)
+        return httpx.Response(status, request=request, stream=cancelled)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         fw = AsyncFirewall(

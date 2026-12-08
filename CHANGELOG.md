@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.7
+
+- Preserve async classification cancellation when closing a response fails.
+- Keep nested requests visible to the async shutdown guard until the outer
+  request finishes.
+- Point the package homepage to silmaril.security.
+
 ## 1.0.6
 
 - Fall back to the legacy classify route when a version 2 compatibility response
