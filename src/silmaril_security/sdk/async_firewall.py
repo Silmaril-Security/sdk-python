@@ -149,7 +149,7 @@ class AsyncFirewall:
         self._closing = False
         self._closed = False
         self._active_requests = 0
-        self._request_tasks: set[asyncio.Task[Any]] = set()
+        self._request_task_depths: dict[asyncio.Task[Any], int] = {}
         self._idle = asyncio.Event()
         self._idle.set()
         self._close_task: asyncio.Task[None] | None = None
@@ -189,7 +189,7 @@ class AsyncFirewall:
             self._loop = loop
         elif loop is not self._loop:
             raise RuntimeError("AsyncFirewall cannot be used from a different event loop")
-        if asyncio.current_task() in self._request_tasks:
+        if asyncio.current_task() in self._request_task_depths:
             raise RuntimeError(
                 "AsyncFirewall.aclose() cannot be called from inside an active "
                 "classification on the same task; close it after the call returns"
@@ -520,6 +520,7 @@ class AsyncFirewall:
                     follow_redirects=False,
                 )
                 fallback_status = is_v2_attempt and is_fallback_status(response.status_code)
+                cancelled = False
                 try:
                     if (
                         response.status_code in _RETRYABLE_STATUS_CODES
@@ -546,11 +547,16 @@ class AsyncFirewall:
                         )
                     else:
                         await response.aread()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
                 finally:
                     try:
                         await response.aclose()
-                    except self._httpx.HTTPError:
-                        if not fallback_status:
+                    except Exception as cleanup_error:
+                        if not cancelled and not (
+                            fallback_status and isinstance(cleanup_error, self._httpx.HTTPError)
+                        ):
                             raise
             except self._httpx.HTTPError:
                 if attempt < max_retries:
@@ -569,13 +575,17 @@ class AsyncFirewall:
         self._idle.clear()
         task = asyncio.current_task()
         if task is not None:
-            self._request_tasks.add(task)
+            self._request_task_depths[task] = self._request_task_depths.get(task, 0) + 1
 
     def _end_request(self) -> None:
         self._active_requests -= 1
         task = asyncio.current_task()
         if task is not None:
-            self._request_tasks.discard(task)
+            depth = self._request_task_depths[task] - 1
+            if depth:
+                self._request_task_depths[task] = depth
+            else:
+                del self._request_task_depths[task]
         if self._active_requests == 0:
             self._idle.set()
 

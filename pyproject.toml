@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "silmaril-security-sdk"
-version = "1.0.6"
+version = "1.0.7"
 description = "Python SDK for Silmaril Firewall prompt injection and jailbreak detection"
 authors = [
     { name = "Silmaril Security Inc" }
@@ -62,7 +62,7 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://silmarilsecurity.com"
+Homepage = "https://silmaril.security/"
 Repository = "https://github.com/Silmaril-Security/sdk-python"
 Issues = "https://github.com/Silmaril-Security/sdk-python/issues"
 Changelog = "https://github.com/Silmaril-Security/sdk-python/blob/main/CHANGELOG.md"
