@@ -396,6 +396,31 @@ async def race(
         await asyncio.gather(running, return_exceptions=True)
 
 
+async def decide_beside(
+    pending: Awaitable[_Verdict],
+    operation: Awaitable[_Result],
+    decide: Callable[[_Verdict, Callable[[], Awaitable[_Result]]], Awaitable[_Result]],
+) -> _Result:
+    """Run an operation beside the verdict that decides its result.
+
+    ``decide`` receives the verdict and a ``join`` that awaits the operation. It
+    resolves with the operation's result, by calling ``join``, or with a
+    replacement. An operation that is not joined, or either side failing,
+    cancels the operation, which is awaited so its cleanup finishes.
+    """
+    verdict_task = asyncio.ensure_future(pending)
+    running = asyncio.ensure_future(operation)
+    try:
+        await asyncio.wait({verdict_task, running}, return_when=asyncio.FIRST_COMPLETED)
+        if running.done() and not verdict_task.done():
+            running.result()
+        return await decide(await verdict_task, lambda: running)
+    finally:
+        verdict_task.cancel()
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
 class Deferred:
     """Pending verdicts grouped by the execution that must join them.
 

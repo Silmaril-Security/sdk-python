@@ -8,11 +8,11 @@ import asyncio
 import inspect
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import uuid4
 
 from silmaril_security.sdk._classify_contract import ClassifyRoute, is_fallback_status
@@ -22,15 +22,24 @@ from silmaril_security.sdk._pending import (
     QUEUED,
     AsyncPendingVerdicts,
     conversation_id,
-    race,
+    decide_beside,
     release_slot,
     snapshot,
     validate_limits,
+)
+from silmaril_security.sdk._rules import (
+    Rules,
+    merge_outcomes,
+    outcomes_hash,
+    rules_for,
+    run_handlers_async,
+    wire_outcomes,
 )
 from silmaril_security.sdk._verdicts import VerdictCache
 from silmaril_security.sdk.exceptions import (
     BatchFirewallBlockedException,
     FirewallBlockedException,
+    OutcomesCompatibilityError,
     SilmarilApiError,
 )
 from silmaril_security.sdk.firewall import (
@@ -51,7 +60,7 @@ from silmaril_security.sdk.firewall import (
     _validate_mode,
     _validate_review,
 )
-from silmaril_security.sdk.hooks import HookLabel
+from silmaril_security.sdk.hooks import HookLabel, normalize_hook_label
 from silmaril_security.sdk.types import (
     BlockedBatchItem,
     BlockResult,
@@ -59,6 +68,8 @@ from silmaril_security.sdk.types import (
     ClassifyEvent,
     FirewallMode,
     GovernanceContext,
+    OutcomeContext,
+    Outcomes,
     ReviewLevel,
 )
 
@@ -117,6 +128,7 @@ class AsyncFirewall:
         max_retries: int = DEFAULT_MAX_RETRIES,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         max_queued: int = DEFAULT_MAX_QUEUED,
+        outcomes: Outcomes | None = None,
     ) -> None:
         try:
             import httpx
@@ -163,6 +175,8 @@ class AsyncFirewall:
         self._close_task: asyncio.Task[None] | None = None
         self._pending = AsyncPendingVerdicts(max_concurrent, max_queued)
         self._verdicts = VerdictCache()
+        self._outcomes = outcomes
+        merge_outcomes(outcomes)
 
     async def __aenter__(self) -> AsyncFirewall:
         self._ensure_client()
@@ -251,31 +265,105 @@ class AsyncFirewall:
         shadow_mode: bool | None = None,
         review: ReviewLevel | None = None,
         request_id: str | None = None,
+        outcomes: Outcomes | None = None,
     ) -> BlockResult:
-        """Classify one text without blocking the event loop."""
-        request_id_value = request_id or str(uuid4())
-        requested_mode = self._effective_mode(mode, shadow_mode)
-        requested_review = self._effective_review(review)
+        """Classify one text without blocking the event loop.
+
+        ``outcomes`` are added to the client's. Their prompts are sent and no
+        handler runs: a block in Block mode raises.
+        """
+        event = await self._classified(
+            text,
+            hook=hook,
+            tool_name=tool_name,
+            metadata=metadata,
+            governance=governance,
+            mode=mode,
+            shadow_mode=shadow_mode,
+            review=review,
+            request_id=request_id,
+            outcomes=outcomes,
+        )
+        if event.blocked and event.mode == "block":
+            raise FirewallBlockedException(
+                prompt_text=text,
+                hook=event.hook,
+                tool_name=tool_name,
+                result=event.result,
+            )
+        return event.result
+
+    def _rules(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> Rules:
+        """The outcome rules for one call: the client's, then each later layer's, for its hook."""
+        return rules_for(merge_outcomes(self._outcomes, *layers), hook)
+
+    def _outcomes_hash(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> str | None:
+        """Identify the rules a check with this hook is enforced under, for remembered verdicts."""
+        return outcomes_hash(self._rules(hook, *layers))
+
+    async def _verdict(self, text: str, **request: Any) -> BlockResult:
+        """Classify one text and report it to ``on_classify`` without enforcing the decision."""
+        return (await self._classified(text, **request)).result
+
+    async def _classified(
+        self,
+        text: str,
+        *,
+        hook: HookLabel | str | None = None,
+        tool_name: str | None = None,
+        metadata: ClassificationMetadata | None = None,
+        governance: GovernanceContext | None = None,
+        mode: FirewallMode | None = None,
+        shadow_mode: bool | None = None,
+        review: ReviewLevel | None = None,
+        request_id: str | None = None,
+        outcomes: Outcomes | None = None,
+    ) -> ClassifyEvent:
         result = await self._classify_raw(
             text,
             hook=hook,
             tool_name=tool_name,
             metadata=metadata,
             governance=governance,
-            request_id=request_id_value,
-            mode=requested_mode,
-            review=requested_review,
+            request_id=request_id or str(uuid4()),
+            mode=self._effective_mode(mode, shadow_mode),
+            review=self._effective_review(review),
+            outcomes=wire_outcomes(self._rules(hook, outcomes)),
         )
         event = _new_classify_event(text=text, hook=hook, tool_name=tool_name, result=result)
         await self._fire_on_classify(event)
-        if event.blocked and event.mode == "block":
-            raise FirewallBlockedException(
-                prompt_text=text,
-                hook=event.hook,
-                tool_name=tool_name,
+        return event
+
+    async def _enforce(
+        self,
+        result: BlockResult,
+        *,
+        text: str,
+        proceed: Callable[[], Awaitable[Any]],
+        hook: HookLabel | str | None = None,
+        tool_name: str | None = None,
+        tool_input: Any = None,
+        metadata: ClassificationMetadata | None = None,
+        outcomes: Outcomes | None = None,
+        block: Callable[[], Any] | None = None,
+        respond: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        """Enforce one verdict: run the handlers of the outcomes it triggered, ending in ``proceed``."""
+        return await run_handlers_async(
+            self._rules(hook, outcomes),
+            OutcomeContext(
+                outcome="",
                 result=result,
-            )
-        return result
+                text=text,
+                hook=normalize_hook_label(hook) if hook is not None else None,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                metadata=metadata,
+                _block=block,
+                _respond=respond,
+            ),
+            proceed,
+        )
 
     async def classify_batch(
         self,
@@ -350,11 +438,20 @@ class AsyncFirewall:
         review: ReviewLevel | None = None,
         request_id: str | None = None,
         output: Callable[[_Result], str] | None = None,
+        outcomes: Outcomes | None = None,
     ) -> _Result:
-        """Run an operation while its input is classified and withhold a blocked result."""
+        """Run an operation while its input is classified and withhold a blocked result.
+
+        In Block mode each triggered outcome's handler runs in order. One that
+        returns without calling ``call_next()`` replaces the result and cancels
+        the operation.
+        """
         self._check_client_lifecycle()
         metadata = snapshot(metadata)
-        classify = partial(self.classify, metadata=metadata, mode=mode, review=review)
+        self._rules(hook, outcomes)
+        classify = partial(
+            self._verdict, metadata=metadata, mode=mode, review=review, outcomes=outcomes
+        )
         conversation = conversation_id(metadata)
         enforcing = _enforces(self._effective_mode(mode, None))
         pending = self._pending.submit(
@@ -383,12 +480,44 @@ class AsyncFirewall:
         except BaseException:
             pending.cancel()
             raise
-        _, result = await race(pending, running)
-        if output is not None:
-            await self._pending.submit(
-                partial(classify, output(result), hook=HookLabel.LLM_OUTPUT), conversation
+        joined: list[_Result] = []
+
+        async def decide(verdict: BlockResult, join: Callable[[], Awaitable[_Result]]) -> Any:
+            async def proceed() -> _Result:
+                joined.append(await join())
+                return joined[0]
+
+            return await self._enforce(
+                verdict,
+                text=text,
+                proceed=proceed,
+                hook=hook,
+                tool_name=tool_name,
+                metadata=metadata,
+                outcomes=outcomes,
             )
-        return result
+
+        enforced = await decide_beside(pending, running, decide)
+        if not joined or output is None:
+            return cast(_Result, enforced)
+        generated = output(joined[0])
+
+        async def keep() -> Any:
+            return enforced
+
+        return cast(
+            _Result,
+            await self._enforce(
+                await self._pending.submit(
+                    partial(classify, generated, hook=HookLabel.LLM_OUTPUT), conversation
+                ),
+                text=generated,
+                proceed=keep,
+                hook=HookLabel.LLM_OUTPUT,
+                metadata=metadata,
+                outcomes=outcomes,
+            ),
+        )
 
     async def flush(self) -> None:
         """Wait for every check queued on this client, foreground or background.
@@ -416,6 +545,7 @@ class AsyncFirewall:
         request_id: str,
         mode: FirewallMode | None = None,
         review: ReviewLevel | None = None,
+        outcomes: Mapping[str, str] | None = None,
     ) -> BlockResult:
         requested_review = self._effective_review(review)
         payload = _single_payload(
@@ -427,6 +557,7 @@ class AsyncFirewall:
             request_id=request_id,
             mode=mode,
             review=requested_review,
+            outcomes=outcomes,
         )
         return (await self._decide(payload, expected_length=1, mode=mode, review=requested_review))[
             0
@@ -467,7 +598,16 @@ class AsyncFirewall:
         mode: FirewallMode | None,
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
-        decode = partial(_block_results, expected_length=expected_length, mode=mode, review=review)
+        outcomes_sent = "outcomes" in payload
+        if outcomes_sent and self._route.legacy:
+            raise OutcomesCompatibilityError("the deployment serves version 1 only")
+        decode = partial(
+            _block_results,
+            expected_length=expected_length,
+            mode=mode,
+            review=review,
+            outcomes_sent=outcomes_sent,
+        )
         client = self._ensure_client()
         scope = _RequestScope()
         reset_scope = self._request_scopes.set((*self._request_scopes.get(), scope))
@@ -485,7 +625,11 @@ class AsyncFirewall:
                     if not is_fallback_status(error.status):
                         raise
                 request = self._build_request(client, self._route.v1_url, content=request.content)
-            results = decode(await self._post_json(client, request))
+            try:
+                results = decode(await self._post_json(client, request))
+            except OutcomesCompatibilityError:
+                self._route.legacy = True
+                raise
             self._route.legacy = True
             return results
         finally:

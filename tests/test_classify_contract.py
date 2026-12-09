@@ -7,7 +7,7 @@ import hashlib
 import inspect
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from operator import itemgetter
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -15,11 +15,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
-import requests
 from wire import (
     V1_URL,
     V2_URL,
-    RecordingAdapter,
+    connect,
     decision,
     governance_block,
     model_block,
@@ -57,62 +56,6 @@ MODEL_BLOCK_V1 = v1(
 )
 MODEL_BLOCK = BlockResult(action="block", source="model", outcome="secret_exposure")
 KINDS = ["sync", "async"]
-
-
-@dataclass
-class Runtime:
-    client: Firewall | AsyncFirewall = field(init=False)
-    urls: list[str] = field(default_factory=list)
-    payloads: list[dict[str, Any]] = field(default_factory=list)
-    api_keys: list[str] = field(default_factory=list)
-
-    def record(self, url: str, body: bytes, api_key: str) -> None:
-        self.urls.append(url)
-        self.payloads.append(json.loads(body))
-        self.api_keys.append(api_key)
-
-    async def call(self, method: str, *args: Any, **options: Any) -> Any:
-        outcome = getattr(self.client, method)(*args, **options)
-        return await outcome if inspect.isawaitable(outcome) else outcome
-
-
-class RuntimeAdapter(RecordingAdapter):
-    def __init__(self, responses: list[tuple[int, Any]], runtime: Runtime) -> None:
-        super().__init__(responses)
-        self.runtime = runtime
-
-    def send(self, request: requests.PreparedRequest, **options: Any) -> requests.Response:
-        self.runtime.record(request.url, request.body, request.headers["x-api-key"])
-        return super().send(request, **options)
-
-
-def connect(
-    kind: str,
-    responses: list[tuple[int, Any]],
-    *,
-    api_url: str = V1_URL,
-    **options: Any,
-) -> Runtime:
-    runtime = Runtime()
-    options = {"api_key": "sk-contract", "api_url": api_url, "max_retries": 0, **options}
-    if kind == "sync":
-        session = requests.Session()
-        adapter = RuntimeAdapter(responses, runtime)
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
-        runtime.client = Firewall(session=session, **options)
-        return runtime
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        runtime.record(str(request.url), request.content, request.headers["x-api-key"])
-        status, body = responses.pop(0)
-        content = {"text": body} if isinstance(body, str) else {"json": body}
-        return httpx.Response(status, request=request, **content)
-
-    runtime.client = AsyncFirewall(
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)), **options
-    )
-    return runtime
 
 
 def expected_governance(governance: dict[str, Any] | None) -> GovernanceDecision | None:
