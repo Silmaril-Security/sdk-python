@@ -505,9 +505,9 @@ class AsyncFirewall:
             )
 
         enforced = await decide_beside(pending, running, decide)
-        if not joined or output is None:
+        if not joined or output is None or enforced is not joined[0]:
             return cast(_Result, enforced)
-        generated = output(enforced)
+        generated = output(joined[0])
 
         async def keep() -> Any:
             return enforced

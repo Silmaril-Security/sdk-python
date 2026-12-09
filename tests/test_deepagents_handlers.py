@@ -20,12 +20,14 @@ from wire import connect, decision, model_block, results  # noqa: E402
 
 from silmaril_security.sdk import (  # noqa: E402
     Firewall,
+    FirewallMiddlewareError,
     HookLabel,
     OutcomesCompatibilityError,
 )
 from silmaril_security.sdk.deepagents import (  # noqa: E402
     SAFE_TOOL_MESSAGE,
     SilmarilDeepAgentsMiddleware,
+    _replacing,
     _with_protection,
     create_deepagents_middleware,
     create_protected_deep_agent,
@@ -134,15 +136,22 @@ async def test_a_reply_is_the_models_turn_and_may_be_a_message_or_a_command(kind
     replied = await call(kind, "model", text.middleware, asked, answer, ran)
     assert isinstance(replied, AIMessage) and replied.content == "Ask sales." and ran == []
 
-    route = Command(goto="billing_escalation", update={"flagged": "refund_fraud"})
-    command = guarded(
-        kind,
-        {"refund_fraud": {"prompt": "Fabricated refund claims.", "handler": lambda _ctx, _n: route}},
-        [triggered("refund_fraud")],
-    )
+    route = Command(update={"flagged": "refund_fraud"})
+    rule = {"prompt": "Fabricated refund claims.", "handler": lambda _ctx, _n: route}
+    command = guarded(kind, {"refund_fraud": rule}, [triggered("refund_fraud")])
     routed = await call(kind, "model", command.middleware, asked, answer, [])
     assert isinstance(routed, ExtendedModelResponse) and routed.command is route
     assert [message.content for message in routed.model_response.result] == [""]
+
+    denial = ToolMessage("denied", tool_call_id="call-1", id="t1")
+    beside = _replacing(routed, [denial])
+    assert beside.model_response is routed.model_response
+    assert beside.command.update == {"flagged": "refund_fraud", "messages": [denial]}
+
+    elsewhere = {**rule, "handler": lambda _ctx, _n: Command(goto="billing_escalation")}
+    unsupported = guarded(kind, {"refund_fraud": elsewhere}, [triggered("refund_fraud")])
+    with pytest.raises(FirewallMiddlewareError, match="may carry an update only"):
+        await call(kind, "model", unsupported.middleware, asked, answer, [])
 
     own = AIMessage("Code withheld.", additional_kwargs={"withheld": True})
     output = guarded(
@@ -266,8 +275,11 @@ def test_a_handlers_own_tool_message_replaces_the_blocked_result_in_a_real_agent
 def test_requested_outcomes_that_differ_from_an_existing_middlewares_are_a_conflict():
     fw = Firewall(api_key="sk", api_url="https://api.test.invalid")
 
+    existing = SilmarilDeepAgentsMiddleware(fw, outcomes={})
     with pytest.raises(ValueError, match="conflicts with requested middleware_options for: outcomes"):
-        _with_protection([SilmarilDeepAgentsMiddleware(fw)], fw, {"outcomes": {"x_rule": "prompt"}})
+        _with_protection([existing], fw, {"outcomes": {"x_rule": "prompt"}})
+
+    assert _with_protection([existing], fw, {})[0] is existing
 
 
 @pytest.mark.asyncio

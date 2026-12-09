@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -68,8 +69,12 @@ def _valid_rule(slug: Any, declared: Any) -> Rule:
 
 
 def _valid_hooks(slug: str, hooks: Any) -> frozenset[str]:
-    labels = None if isinstance(hooks, str | bytes) else {hook_value(hook) for hook in hooks}
-    if not labels or not labels <= _HOOK_LABELS:
+    labels = (
+        [hook_value(hook) for hook in hooks if isinstance(hook, str)]
+        if isinstance(hooks, list | tuple | set | frozenset)
+        else []
+    )
+    if not labels or len(labels) != len(hooks) or not set(labels) <= _HOOK_LABELS:
         raise ValueError(
             f"Firewall: the hooks of outcome {slug} must be a non-empty list of hook labels"
         )
@@ -192,6 +197,13 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
     return run(0)
 
 
+def _started(continuation: Awaitable[Any]) -> asyncio.Task[Any]:
+    """Continue once, as a task every awaiter shares, whether or not the handler awaits it."""
+    task = asyncio.ensure_future(continuation)
+    task.add_done_callback(lambda done: done.cancelled() or done.exception())
+    return task
+
+
 async def run_handlers_async(
     rules: Rules, event: OutcomeContext, proceed: Callable[[], Awaitable[_Result]]
 ) -> _Result:
@@ -206,7 +218,7 @@ async def run_handlers_async(
         if index == len(triggered):
             return await proceed()
         outcome = triggered[index]
-        call_next = _Continuation(outcome, lambda: _once(run(index + 1)))
+        call_next = _Continuation(outcome, lambda: _started(run(index + 1)))
         returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
         if inspect.isawaitable(returned):
             returned = await returned
@@ -215,30 +227,3 @@ async def run_handlers_async(
         return returned
 
     return await run(0)
-
-
-class _once:
-    """An awaitable that runs its coroutine at most once and can be awaited again.
-
-    A later await gets the same result, or the same failure.
-    """
-
-    def __init__(self, coroutine: Awaitable[Any]) -> None:
-        self._coroutine = coroutine
-        self._done = False
-        self._value: Any = None
-        self._error: BaseException | None = None
-
-    def __await__(self) -> Any:
-        return self._resolve().__await__()
-
-    async def _resolve(self) -> Any:
-        if not self._done:
-            self._done = True
-            try:
-                self._value = await self._coroutine
-            except BaseException as error:
-                self._error = error
-        if self._error is not None:
-            raise self._error
-        return self._value

@@ -425,7 +425,9 @@ async def test_classify_batch_is_deprecated_and_sends_no_outcomes(kind):
     assert "outcomes" not in runtime.payloads[0]
 
 
-@pytest.mark.parametrize("hooks", ["tool_call", ["tool_cal"], [], ["on_tool_start"]])
+@pytest.mark.parametrize(
+    "hooks", ["tool_call", ["tool_cal"], [], ["on_tool_start"], 5, {"tool_call": 1}, [["tool_call"]]]
+)
 def test_hooks_that_would_never_match_are_refused(hooks):
     with pytest.raises(ValueError, match="must be a non-empty list of hook labels"):
         Firewall(
@@ -483,16 +485,16 @@ def test_a_continuing_handler_is_not_called_asynchronous_when_the_operation_retu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_the_output_check_screens_what_the_input_handlers_returned(kind):
+async def test_a_result_a_handler_changed_is_returned_without_the_output_check(kind):
     def redact(_ctx: Any, call_next: Any) -> Any:
-        return "REDACTED:" + call_next()
+        return {"redacted": call_next()}
 
     async def redact_async(_ctx: Any, call_next: Any) -> Any:
-        return "REDACTED:" + await call_next()
+        return {"redacted": await call_next()}
 
     runtime = connect(
         kind,
-        [triggered("scraping"), CLEAN],
+        [triggered("scraping")],
         outcomes={
             "scraping": {
                 "prompt": SCRAPING,
@@ -503,11 +505,34 @@ async def test_the_output_check_screens_what_the_input_handlers_returned(kind):
     )
 
     returned = await runtime.call(
-        "protect", operation(kind, "raw secret"), text="event", hook="user_input", output=str
+        "protect",
+        operation(kind, "raw secret"),
+        text="event",
+        hook="user_input",
+        output=lambda result: result.upper(),
     )
 
-    assert returned == "REDACTED:raw secret"
-    assert runtime.payloads[1]["text"] == "REDACTED:raw secret"
+    assert returned == {"redacted": "raw secret"}
+    assert len(runtime.payloads) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_continuation_started_but_not_awaited_still_decides_the_result():
+    async def detach(_ctx: Any, call_next: Any) -> None:
+        asyncio.ensure_future(call_next())
+        await asyncio.sleep(0)
+
+    runtime = connect(
+        "async",
+        [triggered("scraping", "refund_fraud")],
+        outcomes={
+            "scraping": {"prompt": SCRAPING, "handler": detach},
+            "refund_fraud": "Fabricated refund claims.",
+        },
+    )
+
+    with pytest.raises(FirewallBlockedException):
+        await runtime.client.protect(operation("async"), text="event")
 
 
 @pytest.mark.asyncio
@@ -521,9 +546,10 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
     with pytest.raises(OutcomesCompatibilityError, match="refused the request.*line break"):
         await refused.call("classify", "event")
 
-    plain = connect(kind, [(422, '{"detail": "text is required"}')])
-    with pytest.raises(SilmarilApiError):
-        await plain.call("classify", "event")
+    for outcomes in [None, {"scraping": SCRAPING}]:
+        unrelated = connect(kind, [(422, '{"detail": "text is required"}')], outcomes=outcomes)
+        with pytest.raises(SilmarilApiError):
+            await unrelated.call("classify", "event")
 
 
 @pytest.mark.asyncio

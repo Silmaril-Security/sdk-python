@@ -178,12 +178,12 @@ def _block_result_from_json(
 def _refused_outcomes(
     payload: Mapping[str, Any], error: SilmarilApiError
 ) -> OutcomesCompatibilityError | None:
-    """A request with custom outcomes that the deployment refused as invalid.
+    """A request whose custom outcomes the deployment refused as invalid.
 
     Fail-open adapters let an API error through, and a rule the deployment
     refuses would otherwise switch every check off without anyone noticing.
     """
-    if "outcomes" not in payload or error.status != 422:
+    if "outcomes" not in payload or error.status != 422 or "outcome" not in error.body.lower():
         return None
     return OutcomesCompatibilityError(f"the deployment refused the request: {error.body[:300]}")
 
@@ -810,9 +810,9 @@ class Firewall:
             metadata=metadata,
             outcomes=outcomes,
         )
-        if not joined or output is None:
+        if not joined or output is None or enforced is not result:
             return cast(_Result, enforced)
-        generated = output(enforced)
+        generated = output(result)
         return cast(
             _Result,
             self._enforce(

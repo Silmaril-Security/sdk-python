@@ -16,14 +16,24 @@ from uuid import uuid4
 from weakref import WeakValueDictionary, ref
 
 from silmaril_security.sdk._pending import conversation_id, race
-from silmaril_security.sdk._rules import Rules, run_handlers, run_handlers_async, wire_outcomes
+from silmaril_security.sdk._rules import (
+    Rules,
+    merge_outcomes,
+    run_handlers,
+    run_handlers_async,
+    wire_outcomes,
+)
 from silmaril_security.sdk._thread_identity import (
     conversation_metadata,
     reject_conversation_options,
 )
 from silmaril_security.sdk._verdicts import MAX_REMEMBERED, VerdictKey, verdict_key
 from silmaril_security.sdk.async_firewall import AsyncFirewall
-from silmaril_security.sdk.exceptions import OutcomesCompatibilityError, ReviewCompatibilityError
+from silmaril_security.sdk.exceptions import (
+    FirewallMiddlewareError,
+    OutcomesCompatibilityError,
+    ReviewCompatibilityError,
+)
 from silmaril_security.sdk.firewall import Firewall
 from silmaril_security.sdk.hooks import HookLabel
 from silmaril_security.sdk.types import (
@@ -147,12 +157,21 @@ def _with_messages(request: ModelRequest, messages: list[Any]) -> ModelRequest:
 
 
 def _replacing(response: Any, denials: list[ToolMessage]) -> Any:
-    """Answer with the response and replace denied tool results in state by message id."""
+    """Answer with the response and replace denied tool results in state by message id.
+
+    A response that already carries a handler's command keeps its update beside the denials.
+    """
     if not denials:
         return response
     if isinstance(response, AIMessage):
         response = ModelResponse(result=[response])
-    return ExtendedModelResponse(model_response=response, command=Command(update={"messages": denials}))
+    update: dict[str, Any] = {}
+    if isinstance(response, ExtendedModelResponse):
+        if response.command is not None and isinstance(response.command.update, dict):
+            update = dict(response.command.update)
+        response = response.model_response
+    update["messages"] = [*denials, *update.get("messages", [])]
+    return ExtendedModelResponse(model_response=response, command=Command(update=update))
 
 
 class SilmarilDeepAgentsMiddleware(AgentMiddleware):
@@ -489,6 +508,10 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         if reply is None:
             return AIMessage(content=SAFE_OUTPUT_MESSAGE)
         if isinstance(reply, Command):
+            if reply.goto or reply.resume is not None or reply.graph is not None:
+                raise FirewallMiddlewareError(
+                    "a Command returned as a Deep Agents model turn may carry an update only"
+                )
             return ExtendedModelResponse(
                 model_response=ModelResponse(result=[AIMessage(content="")]), command=reply
             )
@@ -550,7 +573,10 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
                 decision = self._classify_decision(str(response.command.update), HookLabel.LLM_OUTPUT, request)
                 if decision.enforce:
                     return self._model_reply(decision)
-            response.model_response = self._filter_output(response.model_response, request)
+            filtered = self._filter_output(response.model_response, request)
+            if isinstance(filtered, ExtendedModelResponse):
+                return filtered
+            response.model_response = filtered
             if any(
                 isinstance(message, AIMessage) and message.content == SAFE_OUTPUT_MESSAGE
                 for message in response.model_response.result
@@ -581,7 +607,10 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
                 )
                 if decision.enforce:
                     return self._model_reply(decision)
-            response.model_response = await self._afilter_output(response.model_response, request)
+            filtered = await self._afilter_output(response.model_response, request)
+            if isinstance(filtered, ExtendedModelResponse):
+                return filtered
+            response.model_response = filtered
             if any(
                 isinstance(message, AIMessage) and message.content == SAFE_OUTPUT_MESSAGE
                 for message in response.model_response.result
@@ -888,9 +917,13 @@ def _with_protection(
         current = existing[0]
         conflicts = [
             attribute
-            for attribute in ("mode", "fail_open", "max_blocked_attempts", "parallel", "outcomes")
+            for attribute in ("mode", "fail_open", "max_blocked_attempts", "parallel")
             if getattr(current, attribute) != getattr(requested, attribute)
         ]
+        if list(merge_outcomes(current.outcomes).items()) != list(
+            merge_outcomes(requested.outcomes).items()
+        ):
+            conflicts.append("outcomes")
         if current.on_classify is not requested.on_classify:
             conflicts.append("on_classify")
         if conflicts:

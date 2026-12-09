@@ -71,15 +71,18 @@ class _Unevaluated:
     """
 
     def __init__(self) -> None:
+        self._lock = Lock()
         self._error: OutcomesCompatibilityError | None = None
 
     def report(self, done: Future[Any] | asyncio.Future[Any]) -> None:
         _report(done)
         if not done.cancelled() and isinstance(done.exception(), OutcomesCompatibilityError):
-            self._error = self._error or done.exception()
+            with self._lock:
+                self._error = self._error or done.exception()
 
     def raise_once(self) -> None:
-        error, self._error = self._error, None
+        with self._lock:
+            error, self._error = self._error, None
         if error is not None:
             raise error
 

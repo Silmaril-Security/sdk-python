@@ -398,8 +398,8 @@ fw = Firewall(
 - Rules can be set on the client, on a LangChain handler or the Deep Agents
   middleware (`outcomes=`), and on one `classify()` or `protect()` call. Later
   layers add rules; a repeated slug replaces the earlier rule in place. A rule
-  that names `hooks` applies, and is sent, only on calls with one of those
-  hooks.
+  that names `hooks`, a non-empty list of `HookLabel` values, applies and is
+  sent only on calls with one of those hooks.
 - Only `{slug: prompt}` is sent to the Firewall. Hooks and handlers stay in
   your process.
 - `mode` stays on the client, the adapter, or the call. There is no mode per
@@ -415,8 +415,9 @@ handler blocks. A handler chooses one of three things:
   the protected call. `call_next()` takes no arguments and can be called once;
   anything else raises `FirewallMiddlewareError`.
 - Returning a value without calling `call_next()` replaces the result. In
-  `protect()` the value is returned in place of your operation's result. In an
-  adapter, `ctx.respond(content)` builds the adapter's own reply.
+  `protect()` the value is returned in place of your operation's result, and a
+  result a handler replaced or changed is returned without the `output` check.
+  In an adapter, `ctx.respond(content)` builds the adapter's own reply.
 - Raising, or calling `ctx.block()`, ends the call with that exception. A
   handler's exception reaches the caller unchanged and is never caught by
   `fail_open`.
@@ -434,14 +435,15 @@ What a reply becomes:
 | Surface | Reply |
 | --- | --- |
 | `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string, or the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
-| Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` returned as given) or the tool's `ToolMessage`. It does not count toward `max_blocked_attempts`. |
+| Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`. |
 | A LangChain handler passed as a callback | Not available. A callback cannot replace a result, so a handler that returns without `call_next()` blocks. |
 
 ### Deployments that do not evaluate custom outcomes
 
 When a call sends custom outcomes and the deployment answers without evaluating
-them, the SDK raises `OutcomesCompatibilityError` instead of treating the
-answer as a pass. Fail-open adapters propagate it.
+them, or refuses them as invalid, the SDK raises `OutcomesCompatibilityError`
+instead of treating the answer as a pass. Fail-open adapters propagate it, and
+`flush()` raises it once when the check ran in the background.
 
 ## Backend Decisions
 
