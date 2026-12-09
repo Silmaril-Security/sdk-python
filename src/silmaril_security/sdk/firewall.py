@@ -183,9 +183,16 @@ def _refused_outcomes(
     Fail-open adapters let an API error through, and a rule the deployment
     refuses would otherwise switch every check off without anyone noticing.
     """
-    if "outcomes" not in payload or error.status != 422 or "outcome" not in error.body.lower():
+    if "outcomes" not in payload or error.status != 422:
         return None
-    return OutcomesCompatibilityError(f"the deployment refused the request: {error.body[:300]}")
+    try:
+        refusal = json.loads(error.body)
+    except ValueError:
+        return None
+    detail = refusal.get("detail") if isinstance(refusal, Mapping) else None
+    if not isinstance(detail, str) or "outcome" not in detail.lower():
+        return None
+    return OutcomesCompatibilityError(f"the deployment refused the request: {detail[:300]}")
 
 
 def _triggered_outcomes_from_json(item: Mapping[str, Any]) -> tuple[str, ...] | None:

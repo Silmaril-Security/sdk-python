@@ -546,8 +546,14 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
     with pytest.raises(OutcomesCompatibilityError, match="refused the request.*line break"):
         await refused.call("classify", "event")
 
-    for outcomes in [None, {"scraping": SCRAPING}]:
-        unrelated = connect(kind, [(422, '{"detail": "text is required"}')], outcomes=outcomes)
+    echoed = '{"detail": [{"loc": ["body", "text"], "input": {"outcomes": {"scraping": "x"}}}]}'
+    for outcomes, body in [
+        (None, '{"detail": "text is required"}'),
+        ({"scraping": SCRAPING}, '{"detail": "text is required"}'),
+        ({"scraping": SCRAPING}, echoed),
+        ({"scraping": SCRAPING}, "outcome service unavailable"),
+    ]:
+        unrelated = connect(kind, [(422, body)], outcomes=outcomes)
         with pytest.raises(SilmarilApiError):
             await unrelated.call("classify", "event")
 
