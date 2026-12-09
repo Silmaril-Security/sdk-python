@@ -273,7 +273,7 @@ class AsyncFirewall:
         self,
         texts: Sequence[str],
         *,
-        hooks: Sequence[HookLabel | str] | None = None,
+        hooks: Sequence[HookLabel | str | None] | None = None,
         tool_names: Sequence[str | None] | None = None,
         metadata: Sequence[ClassificationMetadata | None] | None = None,
         governance: Sequence[GovernanceContext | None] | None = None,
@@ -282,7 +282,10 @@ class AsyncFirewall:
         review: ReviewLevel | None = None,
         request_id: str | None = None,
     ) -> list[BlockResult]:
-        """Classify independent texts in one async request."""
+        """Classify independent texts in one async request.
+
+        A ``None`` entry in ``hooks`` uses the API default for that item.
+        """
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)
@@ -425,7 +428,7 @@ class AsyncFirewall:
         self,
         texts: Sequence[str],
         *,
-        hooks: Sequence[HookLabel | str] | None = None,
+        hooks: Sequence[HookLabel | str | None] | None = None,
         tool_names: Sequence[str | None] | None = None,
         metadata: Sequence[ClassificationMetadata | None] | None = None,
         governance: Sequence[GovernanceContext | None] | None = None,
@@ -560,7 +563,8 @@ class AsyncFirewall:
                             raise
             except self._httpx.HTTPError:
                 if attempt < max_retries:
-                    await self._sleep_before_retry(attempt, None)
+                    # A retryable response can advertise a delay before cleanup fails.
+                    await self._sleep_before_retry(attempt, retry_after)
                     continue
                 raise
 

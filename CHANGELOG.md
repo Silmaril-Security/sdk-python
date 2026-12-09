@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.8
+
+- Honor a retryable response's `Retry-After` header in the async client even if
+  closing that response raises an HTTPX transport error.
+- Type `classify_batch()` hooks as accepting `None` per item in both clients.
+  These entries continue to serialize as JSON `null` for the API default.
+
 ## 1.0.7
 
 - Preserve async classification cancellation when closing a response fails.

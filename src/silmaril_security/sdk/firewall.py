@@ -395,7 +395,7 @@ def _single_payload(
 def _batch_payload(
     texts: Sequence[str],
     *,
-    hooks: Sequence[HookLabel | str] | None,
+    hooks: Sequence[HookLabel | str | None] | None,
     tool_names: Sequence[str | None] | None,
     metadata: Sequence[ClassificationMetadata | None] | None,
     governance: Sequence[GovernanceContext | None] | None,
@@ -561,7 +561,7 @@ class Firewall:
         self,
         texts: Sequence[str],
         *,
-        hooks: Sequence[HookLabel | str] | None = None,
+        hooks: Sequence[HookLabel | str | None] | None = None,
         tool_names: Sequence[str | None] | None = None,
         metadata: Sequence[ClassificationMetadata | None] | None = None,
         governance: Sequence[GovernanceContext | None] | None = None,
@@ -570,7 +570,10 @@ class Firewall:
         review: ReviewLevel | None = None,
         request_id: str | None = None,
     ) -> list[BlockResult]:
-        """Classify multiple independent texts and enforce the backend decisions."""
+        """Classify multiple independent texts and enforce the backend decisions.
+
+        A ``None`` entry in ``hooks`` uses the API default for that item.
+        """
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)
@@ -715,7 +718,7 @@ class Firewall:
         self,
         texts: Sequence[str],
         *,
-        hooks: Sequence[HookLabel | str] | None = None,
+        hooks: Sequence[HookLabel | str | None] | None = None,
         tool_names: Sequence[str | None] | None = None,
         metadata: Sequence[ClassificationMetadata | None] | None = None,
         governance: Sequence[GovernanceContext | None] | None = None,

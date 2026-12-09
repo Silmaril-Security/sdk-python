@@ -609,7 +609,7 @@ try:
         [text1, text2, text3],
         hooks=[
             HookLabel.TOOL_RESPONSE,
-            HookLabel.TOOL_RESPONSE,
+            None,
             HookLabel.TOOL_RESPONSE,
         ],
     )
@@ -624,8 +624,10 @@ tenant-owned thresholding. Each item preserves its metadata, including
 `metadata.conversationId`. Current Cascade treats each input independently and
 neither reads nor updates conversation history. Giving items the same
 `metadata.conversationId` does not connect them into a sequence. Hook,
-tool-name, and metadata arrays must match the number of texts. Thresholds are
-not accepted as a client option or per-call batch override.
+tool-name, and metadata arrays must match the number of texts. Use `None` for
+an item in `hooks` to send JSON `null` and select the API default for that item.
+Omit `hooks` to use the API defaults for the entire batch. Thresholds are not
+accepted as a client option or per-call batch override.
 
 For conversation-aware checks, send complete events through ordered individual
 `classify()` calls with the same `metadata.conversationId`. Wait for each call

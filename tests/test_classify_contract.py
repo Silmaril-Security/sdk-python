@@ -6,10 +6,11 @@ import asyncio
 import hashlib
 import inspect
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 from uuid import uuid4
 
 import httpx
@@ -34,6 +35,7 @@ from silmaril_security.sdk import (
     FirewallBlockedException,
     GovernanceDecision,
     GovernanceResource,
+    HookLabel,
     ReviewCompatibilityError,
     SilmarilApiError,
 )
@@ -328,6 +330,11 @@ async def test_fallback_adapts_version_1_and_is_remembered(kind, status):
     assert runtime.client._route.legacy is True
 
 
+@pytest.mark.parametrize("client", [Firewall, AsyncFirewall])
+def test_batch_hook_annotations_accept_nullable_slots(client):
+    assert get_type_hints(client.classify_batch)["hooks"] == Sequence[HookLabel | str | None] | None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("status", [403, 404, 405])
@@ -339,7 +346,12 @@ async def test_batch_fallback_adapts_version_1_and_is_remembered(kind, status):
     )
 
     with pytest.raises(BatchFirewallBlockedException) as exc_info:
-        await runtime.call("classify_batch", ["safe", "attack"], request_id="req-fallback")
+        await runtime.call(
+            "classify_batch",
+            ["safe", "attack"],
+            hooks=[HookLabel.USER_INPUT, None],
+            request_id="req-fallback",
+        )
     remembered = await runtime.call("classify_batch", ["safe", "attack"], mode="warn")
 
     assert exc_info.value.results == [BlockResult(action="allow"), MODEL_BLOCK]
@@ -348,6 +360,8 @@ async def test_batch_fallback_adapts_version_1_and_is_remembered(kind, status):
     assert runtime.urls == [V2_URL, V1_URL, V1_URL]
     assert runtime.payloads[0] == runtime.payloads[1]
     assert runtime.payloads[0]["texts"] == ["safe", "attack"]
+    assert runtime.payloads[0]["hooks"] == ["user_input", None]
+    assert "hooks" not in runtime.payloads[2]
     assert runtime.client._route.legacy is True
 
 
