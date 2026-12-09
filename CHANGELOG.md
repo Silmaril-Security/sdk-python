@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0
+
+- Add custom outcomes (Classify contract 2.1.0). Rules are set with `outcomes`
+  on the client, a framework adapter, or a call, are sent as a flat
+  `{slug: prompt}` map, and every triggered outcome is returned in
+  `BlockResult.outcomes`.
+- Add outcome handlers. In Block mode `protect()`, the LangChain handlers and
+  the Deep Agents middleware run each triggered outcome's `(ctx, call_next)`
+  handler, which can continue, replace the result, or raise. `AsyncFirewall`
+  and the async adapters accept `async def` handlers. `ctx.respond(content)`
+  builds an adapter's own reply, and a LangGraph `Command` can be returned as
+  the model's turn in Deep Agents.
+- Add `OutcomesCompatibilityError`, raised when custom outcomes were sent and
+  the deployment did not evaluate them, and `FirewallMiddlewareError`.
+- A verdict remembered for a conversation is keyed by the outcome rules its
+  check was enforced under.
+- Deprecate `classify_batch()`, which now emits `DeprecationWarning`. Send one
+  `classify()` per input.
+
 ## 1.0.8
 
 - Honor a retryable response's `Retry-After` header in the async client even if

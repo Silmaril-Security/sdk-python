@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import logging
 import math
+import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ from silmaril_security.sdk.exceptions import (
     SilmarilApiError,
 )
 from silmaril_security.sdk.firewall import (
+    _BATCH_DEPRECATION,
     _MAX_BACKOFF_SECONDS,
     _MAX_ERROR_BODY_BYTES,
     _RETRYABLE_STATUS_CODES,
@@ -380,8 +382,12 @@ class AsyncFirewall:
     ) -> list[BlockResult]:
         """Classify independent texts in one async request.
 
+        .. deprecated:: 1.1.0
+            Send one ``classify()`` per input. A batch cannot carry custom outcomes.
+
         A ``None`` entry in ``hooks`` uses the API default for that item.
         """
+        warnings.warn(_BATCH_DEPRECATION, DeprecationWarning, stacklevel=2)
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)

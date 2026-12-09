@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import time
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -77,6 +78,10 @@ _MAX_BACKOFF_SECONDS = 30.0
 _MAX_ERROR_BODY_BYTES = 1 << 16
 _LEGACY_RESPONSE_MODE: FirewallMode = "block"
 _MISSING = object()
+_BATCH_DEPRECATION = (
+    "classify_batch() is deprecated: send one classify() per input. "
+    "A batch cannot carry custom outcomes."
+)
 _Result = TypeVar("_Result")
 
 
@@ -675,8 +680,12 @@ class Firewall:
     ) -> list[BlockResult]:
         """Classify multiple independent texts and enforce the backend decisions.
 
+        .. deprecated:: 1.1.0
+            Send one ``classify()`` per input. A batch cannot carry custom outcomes.
+
         A ``None`` entry in ``hooks`` uses the API default for that item.
         """
+        warnings.warn(_BATCH_DEPRECATION, DeprecationWarning, stacklevel=2)
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)

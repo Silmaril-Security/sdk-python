@@ -411,3 +411,14 @@ def test_a_remembered_verdict_is_keyed_by_the_rules_its_check_is_enforced_under(
     assert firewall()._outcomes_hash("user_input", on_tool_calls) is None
     handled = {"scraping": {"prompt": SCRAPING, "handler": lambda ctx, call_next: call_next()}}
     assert firewall()._outcomes_hash("user_input", handled) != plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_classify_batch_is_deprecated_and_sends_no_outcomes(kind):
+    runtime = connect(kind, [(200, results(decision()))], outcomes={"scraping": SCRAPING})
+
+    with pytest.warns(DeprecationWarning, match="send one classify\\(\\) per input"):
+        await runtime.call("classify_batch", ["event"])
+
+    assert "outcomes" not in runtime.payloads[0]

@@ -360,6 +360,89 @@ Outcome taxonomy. `outcome` is `None` on an allow:
 - `abuse`: content or actions that violate the tenant's acceptable-use policy.
 - `traditional_ai_abuse`: unsafe AI assistance outside the concrete security outcome classes.
 
+## Custom Outcomes
+
+A custom outcome is a rule you write in a sentence. The Firewall evaluates it
+beside the built-in security outcomes and reports every outcome that triggered
+in `result.outcomes`.
+
+```python
+def review_export(ctx, call_next):
+    if reviewers.approve(tool=ctx.tool_name, arguments=ctx.tool_input):
+        return call_next()
+    return ctx.respond({"ok": False, "error": "Export denied by reviewer."})
+
+
+def refuse_credentials(ctx, call_next):
+    raise PermissionError(f"Credentials are not allowed in {ctx.hook}.")
+
+
+fw = Firewall(
+    api_key=os.environ["SILMARIL_API_KEY"],
+    api_url=os.environ["SILMARIL_API_URL"],
+    outcomes={
+        "refund_fraud": "Fabricated non-delivery claims, altered receipts, or refund social engineering.",
+        "bulk_data_export": {
+            "prompt": "Exporting or querying bulk customer records beyond a single support ticket.",
+            "hooks": [HookLabel.TOOL_CALL],
+            "handler": review_export,
+        },
+        "secret_exposure": {"handler": refuse_credentials},
+    },
+)
+```
+
+- A rule is a prompt string, or a dict of `prompt`, `hooks` and `handler`. A
+  slug matches `^[a-z][a-z0-9_]{0,63}$` and is not a reserved name. A built-in
+  security outcome takes `hooks` and `handler`, and no prompt.
+- Rules can be set on the client, on a LangChain handler or the Deep Agents
+  middleware (`outcomes=`), and on one `classify()` or `protect()` call. Later
+  layers add rules; a repeated slug replaces the earlier rule in place. A rule
+  that names `hooks` applies, and is sent, only on calls with one of those
+  hooks.
+- Only `{slug: prompt}` is sent to the Firewall. Hooks and handlers stay in
+  your process.
+- `mode` stays on the client, the adapter, or the call. There is no mode per
+  outcome.
+
+### Handlers
+
+In Block mode each triggered outcome's handler runs, built-in security outcomes
+first and then custom outcomes in the order you declared them. A rule without a
+handler blocks. A handler chooses one of three things:
+
+- `return call_next()` continues to the next triggered outcome and finally to
+  the protected call. `call_next()` takes no arguments and can be called once;
+  anything else raises `FirewallMiddlewareError`.
+- Returning a value without calling `call_next()` replaces the result. In
+  `protect()` the value is returned in place of your operation's result. In an
+  adapter, `ctx.respond(content)` builds the adapter's own reply.
+- Raising, or calling `ctx.block()`, ends the call with that exception. A
+  handler's exception reaches the caller unchanged and is never caught by
+  `fail_open`.
+
+`AsyncFirewall`, `AsyncSilmarilFirewallHandler` and the async Deep Agents hooks
+accept `async def` handlers, which `await call_next()`. The synchronous client
+and adapters take plain functions.
+
+Handlers do not run in Warn or Shadow mode. `classify()` never runs them: it
+sends the prompts and, in Block mode, raises on a block. A governance block, or
+a model block that names no outcome, ends the call before any handler runs.
+
+What a reply becomes:
+
+| Surface | Reply |
+| --- | --- |
+| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string, or the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
+| Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` returned as given) or the tool's `ToolMessage`. It does not count toward `max_blocked_attempts`. |
+| A LangChain handler passed as a callback | Not available. A callback cannot replace a result, so a handler that returns without `call_next()` blocks. |
+
+### Deployments that do not evaluate custom outcomes
+
+When a call sends custom outcomes and the deployment answers without evaluating
+them, the SDK raises `OutcomesCompatibilityError` instead of treating the
+answer as a pass. Fail-open adapters propagate it.
+
 ## Backend Decisions
 
 Customers do not tune score thresholds in the SDK. The SDK does not send
@@ -574,6 +657,9 @@ event for that conversation.
 - `BatchFirewallBlockedException`: raised by `classify_batch()` when one or more items are blocked under effective Block mode. Carries `blocked` (index, text, hook, tool name, and result for each blocked item) and `results` (the full batch).
 - `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
+- `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them. Fail-open adapters propagate it.
+- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments or more than once, when a synchronous client is given an `async def` handler, or when `ctx.respond()` is called where no result can be replaced.
+
 `PromptBlockedException` and `BatchPromptBlockedException` remain deprecated
 exports in 0.7.0. At runtime they are the same objects as
 `FirewallBlockedException` and `BatchFirewallBlockedException`.
@@ -596,6 +682,9 @@ conversation history for those items. The same `metadata.conversationId` on
 multiple items does not connect them into a sequence.
 
 ## Batch Classification
+
+`classify_batch()` is deprecated and emits `DeprecationWarning`. Send one
+`classify()` per input instead; a batch cannot carry custom outcomes.
 
 The Firewall API accepts up to 100 independent texts per `classify_batch()`
 call. For larger inputs, split the texts and their per-item arguments across
