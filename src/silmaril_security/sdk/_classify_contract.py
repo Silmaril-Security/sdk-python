@@ -1,6 +1,6 @@
 # Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-"""Client rule of classify contract 2.0.0."""
+"""Client rule of classify contract 2.1.0."""
 
 from __future__ import annotations
 
@@ -87,14 +87,14 @@ def _adapt_v1_result(item: Mapping[str, Any]) -> dict[str, Any]:
         isinstance(governance, Mapping) and governance.get("action") == "block"
     )
     model_blocks = blocks and label == "MALICIOUS"
+    outcome = item.get("primary_outcome") if model_blocks and item.get("outcome_scores") else None
     return {
         "action": "block" if blocks else "allow",
         "source": "model" if model_blocks else "governance" if blocks else None,
         "confidence": None,
         "severity": None,
-        "outcome": (
-            item.get("primary_outcome") if model_blocks and item.get("outcome_scores") else None
-        ),
+        "outcome": outcome,
+        "outcomes": None if outcome is None else [outcome],
         "governance": governance,
         "model_id": item.get("model_id"),
     }

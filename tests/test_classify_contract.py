@@ -54,7 +54,9 @@ MODEL_BLOCK_V1 = v1(
     primary_outcome="secret_exposure",
     outcome_scores={"secret_exposure": 0.75},
 )
-MODEL_BLOCK = BlockResult(action="block", source="model", outcome="secret_exposure")
+MODEL_BLOCK = BlockResult(
+    action="block", source="model", outcome="secret_exposure", outcomes=("secret_exposure",)
+)
 KINDS = ["sync", "async"]
 
 
@@ -81,6 +83,7 @@ def expected_results(body: dict[str, Any], **carried: Any) -> list[BlockResult]:
             governance=expected_governance(item["governance"]),
             model_id=item["model_id"],
             review=body.get("review"),
+            outcomes=None if item["outcomes"] is None else tuple(item["outcomes"]),
             **carried,
         )
         for item in body["results"]
@@ -436,7 +439,7 @@ async def test_adapted_governance_block_names_its_source(kind):
 def test_version_1_block_the_model_did_not_make_adapts_to_a_governance_block(governance):
     body = v1("MALICIOUS", model_prediction="BENIGN", governance=governance)
 
-    assert adapt_v1_response(body) == results(governance_block(governance))
+    assert adapt_v1_response(body) == results({**governance_block(governance), "outcomes": None})
 
 
 @pytest.mark.asyncio
@@ -455,8 +458,10 @@ async def test_adapted_result_never_allows_what_version_1_blocked(kind):
 
 @pytest.mark.parametrize("model_id", ["silmaril-cascade-1-6", None])
 def test_version_1_model_id_carries_over(model_id):
-    assert adapt_v1_response(v1(model_id=model_id)) == results(decision(model_id=model_id))
-    assert adapt_v1_response(v1()) == results(decision())
+    assert adapt_v1_response(v1(model_id=model_id)) == results(
+        decision(model_id=model_id, outcomes=None)
+    )
+    assert adapt_v1_response(v1()) == results(decision(outcomes=None))
 
 
 @pytest.mark.asyncio
@@ -487,7 +492,7 @@ def test_version_1_allow_carries_no_source_or_outcome():
         outcome_scores={"secret_exposure": 0.75},
     )
 
-    assert adapt_v1_response(body) == results(decision())
+    assert adapt_v1_response(body) == results(decision(outcomes=None))
 
 
 @pytest.mark.asyncio

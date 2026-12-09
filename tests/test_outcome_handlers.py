@@ -77,7 +77,7 @@ async def test_prompts_are_sent_as_one_flat_map_in_declaration_order(kind):
         ("refund_fraud", "Fabricated claims."),
     ]
     assert runtime.payloads[1]["outcomes"] == {"scraping": "Any page harvesting."}
-    assert result.outcomes == ()
+    assert result.outcomes is None
 
 
 @pytest.mark.asyncio

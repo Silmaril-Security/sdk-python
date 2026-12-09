@@ -171,9 +171,9 @@ def _block_result_from_json(
 
 
 def _triggered_outcomes_from_json(item: Mapping[str, Any]) -> tuple[str, ...] | None:
-    if "outcomes" not in item:
+    outcomes = item.get("outcomes")
+    if outcomes is None:
         return None
-    outcomes = item["outcomes"] or ()
     if not isinstance(outcomes, list | tuple) or not all(isinstance(slug, str) for slug in outcomes):
         raise ValueError("Firewall: backend result 'outcomes' must be a list of strings or null")
     return tuple(outcomes)

@@ -61,7 +61,7 @@ class BlockResult:
     review: ReviewLevel | None = None
     mode: FirewallMode | None = None
     outcomes: tuple[str, ...] | None = None
-    """Every outcome that triggered. None from a deployment older than contract 2.1.0."""
+    """Every outcome that triggered. None when none did, or when the deployment reports none."""
 
     @property
     def blocked(self) -> bool:
