@@ -1031,6 +1031,38 @@ async def test_body_read_error_is_retried_and_then_succeeds(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_close", [False, True], ids=["clean-close", "close-error"])
+async def test_retryable_response_respects_retry_after_when_closing(monkeypatch, fail_close):
+    seen: list[httpx.Request] = []
+    sleeps: list[float] = []
+    body = InterruptedErrorBody(httpx.ReadError("stream broke"), fail_close=fail_close)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(503, headers={"Retry-After": "120"}, stream=body)
+        return response(request)
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        fw = AsyncFirewall(
+            api_key="sk",
+            api_url=TEST_API_URL,
+            http_client=client,
+            max_retries=1,
+        )
+        monkeypatch.setattr(asyncio, "sleep", record_sleep)
+        result = await fw.classify("retry once")
+
+    assert body.closed
+    assert [request.url.path for request in seen] == ["/v2/classify"] * 2
+    assert sleeps == [120.0]
+    assert result.action == "allow"
+
+
+@pytest.mark.asyncio
 async def test_custom_client_params_preserve_url_query_for_retries_and_fallback(monkeypatch):
     seen: list[httpx.Request] = []
     path_attempts: dict[str, int] = {}
