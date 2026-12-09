@@ -85,11 +85,14 @@ def wire_outcomes(rules: Rules) -> dict[str, str] | None:
 
 
 def outcomes_hash(rules: Rules) -> str | None:
-    """Identify the custom outcomes a verdict was reached under; None when there were none."""
-    prompts = wire_outcomes(rules)
-    if prompts is None:
+    """Identify the rules a verdict was enforced under; None when there were none.
+
+    Covers each rule's prompt and whether a handler decides it.
+    """
+    if not rules:
         return None
-    return hashlib.sha256(json.dumps(list(prompts.items())).encode("utf-8")).hexdigest()
+    identity = [[slug, rule.prompt, rule.handler is not None] for slug, rule in rules.items()]
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
 
 
 def triggered_outcomes(result: BlockResult) -> tuple[str, ...]:

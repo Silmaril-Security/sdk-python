@@ -34,11 +34,20 @@ from silmaril_security.sdk._pending import (
     snapshot,
     validate_limits,
 )
+from silmaril_security.sdk._rules import (
+    Rules,
+    merge_outcomes,
+    outcomes_hash,
+    rules_for,
+    run_handlers,
+    wire_outcomes,
+)
 from silmaril_security.sdk._verdicts import VerdictCache
 from silmaril_security.sdk._version import VERSION
 from silmaril_security.sdk.exceptions import (
     BatchFirewallBlockedException,
     FirewallBlockedException,
+    OutcomesCompatibilityError,
     ReviewCompatibilityError,
     SilmarilApiError,
 )
@@ -54,6 +63,8 @@ from silmaril_security.sdk.types import (
     GovernanceDecision,
     GovernanceResource,
     GovernanceResourceKind,
+    OutcomeContext,
+    Outcomes,
     ReviewLevel,
 )
 
@@ -155,7 +166,17 @@ def _block_result_from_json(
         model_id=item.get("model_id"),
         review=review,
         mode=mode,
+        outcomes=_triggered_outcomes_from_json(item),
     )
+
+
+def _triggered_outcomes_from_json(item: Mapping[str, Any]) -> tuple[str, ...] | None:
+    if "outcomes" not in item:
+        return None
+    outcomes = item["outcomes"] or ()
+    if not isinstance(outcomes, list | tuple) or not all(isinstance(slug, str) for slug in outcomes):
+        raise ValueError("Firewall: backend result 'outcomes' must be a list of strings or null")
+    return tuple(outcomes)
 
 
 def _block_results(
@@ -164,6 +185,7 @@ def _block_results(
     expected_length: int,
     mode: FirewallMode | None,
     review: ReviewLevel | None,
+    outcomes_sent: bool = False,
 ) -> list[BlockResult]:
     _require_review_acknowledgement(body, review)
     if is_v2_response(body):
@@ -171,8 +193,14 @@ def _block_results(
     else:
         response_modes = [item.get("mode") for item in v1_items(body)]
         results = adapt_v1_response(body)["results"]
+        if outcomes_sent:
+            raise OutcomesCompatibilityError("the deployment answered with a version 1 response")
     if not isinstance(results, list):
         raise ValueError("Firewall: backend response 'results' must be a list")
+    if outcomes_sent and any(
+        isinstance(item, Mapping) and "outcomes" not in item for item in results
+    ):
+        raise OutcomesCompatibilityError("the response has no outcomes field")
     if len(results) != expected_length:
         raise ValueError(
             f"Firewall: results length {len(results)} does not match texts length "
@@ -375,8 +403,11 @@ def _single_payload(
     request_id: str,
     mode: FirewallMode | None,
     review: ReviewLevel | None,
+    outcomes: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"text": sanitize_text(text)}
+    if outcomes:
+        payload["outcomes"] = dict(outcomes)
     if mode is not None:
         payload["mode"] = mode
     if review is not None:
@@ -489,6 +520,7 @@ class Firewall:
         max_retries: int = DEFAULT_MAX_RETRIES,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         max_queued: int = DEFAULT_MAX_QUEUED,
+        outcomes: Outcomes | None = None,
     ) -> None:
         if not api_key:
             raise ValueError("Firewall: api_key is required")
@@ -513,6 +545,16 @@ class Firewall:
         self._pending = PendingVerdicts(max_concurrent, max_queued)
         self._verdicts = VerdictCache()
         self._route = ClassifyRoute.from_api_url(api_url)
+        self._outcomes = outcomes
+        merge_outcomes(outcomes)
+
+    def _rules(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> Rules:
+        """The outcome rules for one call: the client's, then each later layer's, for its hook."""
+        return rules_for(merge_outcomes(self._outcomes, *layers), hook)
+
+    def _outcomes_hash(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> str | None:
+        """Identify the rules a check with this hook is enforced under, for remembered verdicts."""
+        return outcomes_hash(self._rules(hook, *layers))
 
     def classify(
         self,
@@ -526,36 +568,97 @@ class Firewall:
         shadow_mode: bool | None = None,
         review: ReviewLevel | None = None,
         request_id: str | None = None,
+        outcomes: Outcomes | None = None,
     ) -> BlockResult:
-        """Classify a single text and enforce the backend decision."""
-        request_id_value = request_id or str(uuid4())
-        requested_mode = self._effective_mode(mode, shadow_mode)
-        requested_review = self._effective_review(review)
+        """Classify a single text and enforce the backend decision.
+
+        ``outcomes`` are added to the client's. Their prompts are sent and no
+        handler runs: a block in Block mode raises.
+        """
+        event = self._classified(
+            text,
+            hook=hook,
+            tool_name=tool_name,
+            metadata=metadata,
+            governance=governance,
+            mode=mode,
+            shadow_mode=shadow_mode,
+            review=review,
+            request_id=request_id,
+            outcomes=outcomes,
+        )
+        if event.blocked and event.mode == "block":
+            raise FirewallBlockedException(
+                prompt_text=text,
+                hook=event.hook,
+                tool_name=tool_name,
+                result=event.result,
+            )
+        return event.result
+
+    def _verdict(self, text: str, **request: Any) -> BlockResult:
+        """Classify one text and report it to ``on_classify`` without enforcing the decision."""
+        return self._classified(text, **request).result
+
+    def _classified(
+        self,
+        text: str,
+        *,
+        hook: HookLabel | str | None = None,
+        tool_name: str | None = None,
+        metadata: ClassificationMetadata | None = None,
+        governance: GovernanceContext | None = None,
+        mode: FirewallMode | None = None,
+        shadow_mode: bool | None = None,
+        review: ReviewLevel | None = None,
+        request_id: str | None = None,
+        outcomes: Outcomes | None = None,
+    ) -> ClassifyEvent:
         result = self._classify_raw(
             text,
             hook=hook,
             tool_name=tool_name,
             metadata=metadata,
             governance=governance,
-            request_id=request_id_value,
-            mode=requested_mode,
-            review=requested_review,
+            request_id=request_id or str(uuid4()),
+            mode=self._effective_mode(mode, shadow_mode),
+            review=self._effective_review(review),
+            outcomes=wire_outcomes(self._rules(hook, outcomes)),
         )
-        event = self._new_classify_event(
-            text=text,
-            hook=hook,
-            tool_name=tool_name,
-            result=result,
-        )
+        event = self._new_classify_event(text=text, hook=hook, tool_name=tool_name, result=result)
         self._fire_on_classify(event)
-        if event.blocked and event.mode == "block":
-            raise FirewallBlockedException(
-                prompt_text=text,
-                hook=event.hook,
-                tool_name=tool_name,
+        return event
+
+    def _enforce(
+        self,
+        result: BlockResult,
+        *,
+        text: str,
+        proceed: Callable[[], Any],
+        hook: HookLabel | str | None = None,
+        tool_name: str | None = None,
+        tool_input: Any = None,
+        metadata: ClassificationMetadata | None = None,
+        outcomes: Outcomes | None = None,
+        block: Callable[[], Any] | None = None,
+        respond: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        """Enforce one verdict: run the handlers of the outcomes it triggered, ending in ``proceed``."""
+        return run_handlers(
+            self._rules(hook, outcomes),
+            OutcomeContext(
+                outcome="",
                 result=result,
-            )
-        return result
+                text=text,
+                hook=normalize_hook_label(hook) if hook is not None else None,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                metadata=metadata,
+                _block=block,
+                _respond=respond,
+            ),
+            proceed,
+        )
 
     def classify_batch(
         self,
@@ -630,10 +733,18 @@ class Firewall:
         review: ReviewLevel | None = None,
         request_id: str | None = None,
         output: Callable[[_Result], str] | None = None,
+        outcomes: Outcomes | None = None,
     ) -> _Result:
-        """Run an operation while its input is classified and withhold a blocked result."""
+        """Run an operation while its input is classified and withhold a blocked result.
+
+        In Block mode each triggered outcome's handler runs in order. One that
+        returns without calling ``call_next()`` replaces the result.
+        """
         metadata = snapshot(metadata)
-        classify = partial(self.classify, metadata=metadata, mode=mode, review=review)
+        self._rules(hook, outcomes)
+        classify = partial(
+            self._verdict, metadata=metadata, mode=mode, review=review, outcomes=outcomes
+        )
         conversation = conversation_id(metadata)
         enforcing = _enforces(self._effective_mode(mode, None))
         pending = self._pending.submit(
@@ -654,17 +765,45 @@ class Firewall:
             if enforcing:
                 pending.cancel()
             raise
-        if enforcing:
-            pending.result()
-        if output is not None:
-            generated = self._pending.submit(
-                partial(classify, output(result), hook=HookLabel.LLM_OUTPUT),
-                conversation,
-                background=not enforcing,
-            )
-            if enforcing:
-                generated.result()
-        return result
+        if not enforcing:
+            if output is not None:
+                self._pending.submit(
+                    partial(classify, output(result), hook=HookLabel.LLM_OUTPUT),
+                    conversation,
+                    background=True,
+                )
+            return result
+        joined: list[_Result] = []
+
+        def join() -> _Result:
+            joined.append(result)
+            return result
+
+        enforced = self._enforce(
+            pending.result(),
+            text=text,
+            proceed=join,
+            hook=hook,
+            tool_name=tool_name,
+            metadata=metadata,
+            outcomes=outcomes,
+        )
+        if not joined or output is None:
+            return cast(_Result, enforced)
+        generated = output(result)
+        return cast(
+            _Result,
+            self._enforce(
+                self._pending.submit(
+                    partial(classify, generated, hook=HookLabel.LLM_OUTPUT), conversation
+                ).result(),
+                text=generated,
+                proceed=lambda: enforced,
+                hook=HookLabel.LLM_OUTPUT,
+                metadata=metadata,
+                outcomes=outcomes,
+            ),
+        )
 
     def flush(self) -> None:
         """Wait for every check queued on this client, foreground or background.
@@ -700,6 +839,7 @@ class Firewall:
         request_id: str,
         mode: FirewallMode | None = None,
         review: ReviewLevel | None = None,
+        outcomes: Mapping[str, str] | None = None,
     ) -> BlockResult:
         requested_review = self._effective_review(review)
         payload = _single_payload(
@@ -711,6 +851,7 @@ class Firewall:
             request_id=request_id,
             mode=mode,
             review=requested_review,
+            outcomes=outcomes,
         )
         return self._decide(payload, expected_length=1, mode=mode, review=requested_review)[0]
 
@@ -749,7 +890,16 @@ class Firewall:
         mode: FirewallMode | None,
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
-        decode = partial(_block_results, expected_length=expected_length, mode=mode, review=review)
+        outcomes_sent = "outcomes" in payload
+        if outcomes_sent and self._route.legacy:
+            raise OutcomesCompatibilityError("the deployment serves version 1 only")
+        decode = partial(
+            _block_results,
+            expected_length=expected_length,
+            mode=mode,
+            review=review,
+            outcomes_sent=outcomes_sent,
+        )
         body = json.dumps(payload)
         if not self._route.legacy:
             try:
@@ -757,7 +907,11 @@ class Firewall:
             except SilmarilApiError as error:
                 if not is_fallback_status(error.status):
                     raise
-        results = decode(self._post_json(self._route.v1_url, body))
+        try:
+            results = decode(self._post_json(self._route.v1_url, body))
+        except OutcomesCompatibilityError:
+            self._route.legacy = True
+            raise
         self._route.legacy = True
         return results
 
