@@ -52,6 +52,18 @@ class ReviewCompatibilityError(Exception):
         )
 
 
+class OutcomesCompatibilityError(Exception):
+    """Raised when custom outcomes were sent and the deployment did not evaluate them."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"Firewall: custom outcomes were not evaluated: {reason}")
+
+
+class FirewallMiddlewareError(Exception):
+    """Raised when an outcome handler misuses ``call_next()`` or ``ctx.respond()``."""
+
+
 class FirewallBlockedException(Exception):
     """Raised when a single classification is blocked by the Firewall."""
 

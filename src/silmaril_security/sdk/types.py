@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, Literal
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, NoReturn, TypedDict
 
 from silmaril_security.sdk.hooks import HookLabel
 from silmaril_security.sdk.outcomes import HarmfulOutcomeValue
@@ -60,10 +60,72 @@ class BlockResult:
     model_id: str | None = None
     review: ReviewLevel | None = None
     mode: FirewallMode | None = None
+    outcomes: tuple[str, ...] | None = None
+    """Every outcome that triggered. None from a deployment older than contract 2.1.0."""
 
     @property
     def blocked(self) -> bool:
         return self.action != "allow"
+
+
+@dataclass(frozen=True)
+class OutcomeContext:
+    """What an outcome handler sees about the event that triggered its outcome."""
+
+    outcome: str
+    result: BlockResult
+    text: str
+    hook: HookLabel | None = None
+    tool_name: str | None = None
+    tool_input: Any = None
+    metadata: ClassificationMetadata | None = None
+    _block: Callable[[], NoReturn] | None = field(default=None, repr=False, compare=False)
+    _respond: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
+
+    def block(self) -> NoReturn:
+        """Raise the `FirewallBlockedException` a rule without a handler raises."""
+        from silmaril_security.sdk.exceptions import FirewallBlockedException
+
+        if self._block is not None:
+            self._block()
+        raise FirewallBlockedException(
+            prompt_text=self.text,
+            hook=self.hook or HookLabel.UNKNOWN,
+            tool_name=self.tool_name,
+            result=self.result,
+        )
+
+    def respond(self, content: Any) -> Any:
+        """Framework adapters only: a native reply or tool denial that replaces the result."""
+        from silmaril_security.sdk.exceptions import FirewallMiddlewareError
+
+        if self._respond is None:
+            raise FirewallMiddlewareError(
+                "ctx.respond() is available only in framework adapters that can replace a result"
+            )
+        return self._respond(content)
+
+
+OutcomeHandler = Callable[[OutcomeContext, Callable[..., Any]], Any]
+"""Runs when its outcome triggers in Block mode.
+
+``call_next()`` continues to the next triggered outcome and finally the protected
+call. Returning without calling it replaces the result, and a raised exception
+reaches the caller unchanged. `AsyncFirewall` accepts ``async def`` handlers.
+"""
+
+
+class OutcomeRule(TypedDict, total=False):
+    prompt: str
+    """What the outcome means. Required for a custom outcome; not allowed on a built-in one."""
+    hooks: Sequence[HookLabel | str]
+    """Limits the rule to calls with one of these hooks."""
+    handler: OutcomeHandler
+    """Defaults to blocking."""
+
+
+Outcomes = Mapping[str, "str | OutcomeRule"]
+"""Outcome rules by slug, in declaration order. A string is shorthand for ``{"prompt": ...}``."""
 
 
 @dataclass(frozen=True, init=False)
