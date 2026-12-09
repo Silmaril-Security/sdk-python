@@ -9,14 +9,26 @@ import pytest
 
 pytest.importorskip("deepagents")
 
+from langchain.agents.middleware import ExtendedModelResponse  # noqa: E402
+from langchain_core.language_models.fake_chat_models import (  # noqa: E402
+    FakeMessagesListChatModel,
+)
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
+from langchain_core.tools import tool  # noqa: E402
 from langgraph.types import Command  # noqa: E402
 from wire import connect, decision, model_block, results  # noqa: E402
 
-from silmaril_security.sdk import HookLabel, OutcomesCompatibilityError  # noqa: E402
+from silmaril_security.sdk import (  # noqa: E402
+    Firewall,
+    HookLabel,
+    OutcomesCompatibilityError,
+)
 from silmaril_security.sdk.deepagents import (  # noqa: E402
     SAFE_TOOL_MESSAGE,
+    SilmarilDeepAgentsMiddleware,
+    _with_protection,
     create_deepagents_middleware,
+    create_protected_deep_agent,
 )
 
 KINDS = ["sync", "async"]
@@ -128,7 +140,9 @@ async def test_a_reply_is_the_models_turn_and_may_be_a_message_or_a_command(kind
         {"refund_fraud": {"prompt": "Fabricated refund claims.", "handler": lambda _ctx, _n: route}},
         [triggered("refund_fraud")],
     )
-    assert await call(kind, "model", command.middleware, asked, answer, []) is route
+    routed = await call(kind, "model", command.middleware, asked, answer, [])
+    assert isinstance(routed, ExtendedModelResponse) and routed.command is route
+    assert [message.content for message in routed.model_response.result] == [""]
 
     own = AIMessage("Code withheld.", additional_kwargs={"withheld": True})
     output = guarded(
@@ -187,3 +201,88 @@ async def test_a_reply_is_not_screened_as_a_tool_result_by_the_next_parallel_mod
     await call(kind, "model", runtime.middleware, request(messages), AIMessage("One at a time, then."), [])
 
     assert "tool_response" not in [payload["hook"] for payload in runtime.payloads]
+
+
+class ToolCallingModel(FakeMessagesListChatModel):
+    def bind_tools(self, *args: Any, **kwargs: Any) -> Any:
+        return self
+
+
+@tool
+def export_customers(limit: int) -> str:
+    """Export customer records."""
+    return "SECRET ROWS"
+
+
+def test_a_command_reply_is_applied_by_a_real_agent_run():
+    routed = AIMessage("Routed to billing.")
+    runtime = connect(
+        "sync",
+        [triggered("refund_fraud")],
+        outcomes={
+            "refund_fraud": {
+                "prompt": "Fabricated refund claims.",
+                "handler": lambda _ctx, _n: Command(update={"messages": [routed]}),
+            }
+        },
+    )
+    agent = create_protected_deep_agent(
+        runtime.client, model=ToolCallingModel(responses=[AIMessage("model answer")])
+    )
+
+    output = agent.invoke({"messages": [{"role": "user", "content": "refund me twice"}]})
+
+    contents = [message.content for message in output["messages"]]
+    assert "Routed to billing." in contents and "model answer" not in contents
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_a_handlers_own_tool_message_replaces_the_blocked_result_in_a_real_agent_run(parallel):
+    runtime = connect(
+        "sync",
+        [CLEAN, CLEAN, triggered("data_dump"), CLEAN, CLEAN, CLEAN],
+        outcomes={
+            "data_dump": {
+                "prompt": "Returns bulk customer rows.",
+                "hooks": [HookLabel.TOOL_RESPONSE],
+                "handler": lambda _ctx, _n: ToolMessage("withheld", tool_call_id="unknown"),
+            }
+        },
+    )
+    model = ToolCallingModel(responses=[
+        AIMessage("", tool_calls=[{"name": "export_customers", "args": {"limit": 5}, "id": "call-1"}]),
+        AIMessage("done"),
+    ])
+    agent = create_protected_deep_agent(
+        runtime.client, model=model, tools=[export_customers], middleware_options={"parallel": parallel}
+    )
+
+    output = agent.invoke({"messages": [{"role": "user", "content": "export five"}]})
+
+    tool_messages = [m for m in output["messages"] if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.content) for m in tool_messages] == [("call-1", "withheld")]
+
+
+def test_requested_outcomes_that_differ_from_an_existing_middlewares_are_a_conflict():
+    fw = Firewall(api_key="sk", api_url="https://api.test.invalid")
+
+    with pytest.raises(ValueError, match="conflicts with requested middleware_options for: outcomes"):
+        _with_protection([SilmarilDeepAgentsMiddleware(fw)], fw, {"outcomes": {"x_rule": "prompt"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_the_async_hooks_take_an_async_handler_with_a_synchronous_client(parallel):
+    async def deny(ctx: Any, _call_next: Any) -> Any:
+        return ctx.respond("Export one account at a time.")
+
+    runtime = guarded(
+        "sync",
+        {"bulk_export": {"prompt": EXPORT, "hooks": [HookLabel.TOOL_CALL], "handler": deny}},
+        [triggered("bulk_export")],
+        parallel=parallel,
+    )
+
+    result = await call("async", "tool", runtime.middleware, request(), tool_result(), [])
+
+    assert result.content == "Export one account at a time."

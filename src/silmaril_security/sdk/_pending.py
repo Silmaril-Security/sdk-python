@@ -13,6 +13,8 @@ from copy import deepcopy
 from threading import Lock, local
 from typing import Any, TypeVar
 
+from silmaril_security.sdk.exceptions import OutcomesCompatibilityError
+
 LOG = logging.getLogger("silmaril_security.sdk")
 
 DEFAULT_MAX_CONCURRENT = 32
@@ -60,6 +62,26 @@ def release_slot() -> None:
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
     if not done.cancelled() and done.exception() is not None:
         LOG.warning("background classification failed", exc_info=done.exception())
+
+
+class _Unevaluated:
+    """Remembers that a background check's custom outcomes were not evaluated.
+
+    Nothing joins a background check, so the next flush raises this once.
+    """
+
+    def __init__(self) -> None:
+        self._error: OutcomesCompatibilityError | None = None
+
+    def report(self, done: Future[Any] | asyncio.Future[Any]) -> None:
+        _report(done)
+        if not done.cancelled() and isinstance(done.exception(), OutcomesCompatibilityError):
+            self._error = self._error or done.exception()
+
+    def raise_once(self) -> None:
+        error, self._error = self._error, None
+        if error is not None:
+            raise error
 
 
 def _retrieve(done: asyncio.Future[Any]) -> None:
@@ -118,6 +140,7 @@ class PendingVerdicts:
         self._depths = _Depths(max_concurrent, max_queued)
         self._tails: dict[str, Future[None]] = {}
         self._outstanding: set[Future[None]] = set()
+        self.unevaluated = _Unevaluated()
 
     def submit(
         self,
@@ -135,7 +158,7 @@ class PendingVerdicts:
         context = copy_context()
         if background:
             context.run(RETRY_LIMIT.set, BACKGROUND_RETRIES)
-            pending.add_done_callback(_report)
+            pending.add_done_callback(self.unevaluated.report)
         with self._lock:
             if not self._depths.enter(conversation, background):
                 pending.set_result(None)
@@ -214,6 +237,7 @@ class AsyncPendingVerdicts:
         self._closers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
         self._flushers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
         self._skips = asyncio.Event()
+        self.unevaluated = _Unevaluated()
 
     def submit(
         self,
@@ -232,7 +256,7 @@ class AsyncPendingVerdicts:
         if self._slots is None:
             self._slots = asyncio.Semaphore(self._max_concurrent)
         verdict: asyncio.Future[_Verdict | None] = loop.create_future()
-        verdict.add_done_callback(_report if background else _retrieve)
+        verdict.add_done_callback(self.unevaluated.report if background else _retrieve)
         if not self._depths.enter(conversation, background):
             verdict.set_result(None)
             return verdict

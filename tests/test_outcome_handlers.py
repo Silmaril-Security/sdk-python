@@ -15,6 +15,7 @@ from silmaril_security.sdk import (
     FirewallMiddlewareError,
     HookLabel,
     OutcomesCompatibilityError,
+    SilmarilApiError,
 )
 
 KINDS = ["sync", "async"]
@@ -422,3 +423,117 @@ async def test_classify_batch_is_deprecated_and_sends_no_outcomes(kind):
         await runtime.call("classify_batch", ["event"])
 
     assert "outcomes" not in runtime.payloads[0]
+
+
+@pytest.mark.parametrize("hooks", ["tool_call", ["tool_cal"], [], ["on_tool_start"]])
+def test_hooks_that_would_never_match_are_refused(hooks):
+    with pytest.raises(ValueError, match="must be a non-empty list of hook labels"):
+        Firewall(
+            api_key="sk",
+            api_url="https://api.test.invalid",
+            outcomes={"scraping": {"prompt": SCRAPING, "hooks": hooks}},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_handler_that_swallows_a_later_block_and_returns_nothing_still_blocks(kind):
+    def swallow(_ctx: Any, call_next: Any) -> Any:
+        try:
+            return call_next()
+        except FirewallBlockedException:
+            return None
+
+    async def swallow_async(_ctx: Any, call_next: Any) -> Any:
+        try:
+            return await call_next()
+        except FirewallBlockedException:
+            return None
+
+    runtime = connect(
+        kind,
+        [triggered("scraping", "refund_fraud")],
+        outcomes={
+            "scraping": {
+                "prompt": SCRAPING,
+                "handler": swallow if kind == "sync" else swallow_async,
+            },
+            "refund_fraud": "Fabricated refund claims.",
+        },
+    )
+
+    with pytest.raises(FirewallBlockedException):
+        await runtime.call("protect", operation(kind), text="event")
+
+
+def test_a_continuing_handler_is_not_called_asynchronous_when_the_operation_returns_an_awaitable():
+    async def later() -> str:
+        return "done"
+
+    runtime = connect(
+        "sync",
+        [triggered("scraping")],
+        outcomes={"scraping": {"prompt": SCRAPING, "handler": lambda _ctx, call_next: call_next()}},
+    )
+
+    pending = runtime.client.protect(later, text="event")
+
+    assert asyncio.run(pending) == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_output_check_screens_what_the_input_handlers_returned(kind):
+    def redact(_ctx: Any, call_next: Any) -> Any:
+        return "REDACTED:" + call_next()
+
+    async def redact_async(_ctx: Any, call_next: Any) -> Any:
+        return "REDACTED:" + await call_next()
+
+    runtime = connect(
+        kind,
+        [triggered("scraping"), CLEAN],
+        outcomes={
+            "scraping": {
+                "prompt": SCRAPING,
+                "hooks": [HookLabel.USER_INPUT],
+                "handler": redact if kind == "sync" else redact_async,
+            }
+        },
+    )
+
+    returned = await runtime.call(
+        "protect", operation(kind, "raw secret"), text="event", hook="user_input", output=str
+    )
+
+    assert returned == "REDACTED:raw secret"
+    assert runtime.payloads[1]["text"] == "REDACTED:raw secret"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_not(kind):
+    refused = connect(
+        kind,
+        [(422, '{"detail": "outcome prompt contains a line break"}')],
+        outcomes={"scraping": "line one\nline two"},
+    )
+    with pytest.raises(OutcomesCompatibilityError, match="refused the request.*line break"):
+        await refused.call("classify", "event")
+
+    plain = connect(kind, [(422, '{"detail": "text is required"}')])
+    with pytest.raises(SilmarilApiError):
+        await plain.call("classify", "event")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_flush_raises_once_when_a_background_checks_outcomes_were_not_evaluated(kind):
+    runtime = connect(
+        kind, [(200, results(decision()))], mode="warn", outcomes={"scraping": SCRAPING}
+    )
+
+    assert await runtime.call("protect", operation(kind), text="event") == "done"
+    with pytest.raises(OutcomesCompatibilityError):
+        await runtime.call("flush")
+    await runtime.call("flush")

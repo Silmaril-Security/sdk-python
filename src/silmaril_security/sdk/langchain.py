@@ -548,6 +548,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         Parallel and background checks are queued; sequential checks are not.
         """
         await self._pending.drain(asyncio.current_task())
+        self._pending.unevaluated.raise_once()
 
     async def _settle_root(self, run_id: UUID | str) -> None:
         if self._thread_runs.root(run_id) == str(run_id):

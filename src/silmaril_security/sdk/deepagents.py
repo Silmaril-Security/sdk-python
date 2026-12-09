@@ -263,9 +263,14 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             _block=_default_block, _respond=lambda content: content,
         )
 
-    def _decide(
-        self, text: str, hook: HookLabel, tool_name: str | None, metadata: dict[str, Any], tool_input: Any = None,
-    ) -> _Decision:
+    def _checked(
+        self, text: str, hook: HookLabel, tool_name: str | None, metadata: dict[str, Any],
+    ) -> _Decision | tuple[BlockResult, FirewallMode, Rules]:
+        """Classify one text with the synchronous client.
+
+        A block that outcome handlers decide is returned undecided, as the
+        verdict, its mode and the rules that apply.
+        """
         firewall = self._sync_firewall()
         if not text.strip():
             return _Decision(False, self.mode)
@@ -286,9 +291,38 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         self._observe(ClassifyEvent(hook, tool_name, text, result, result.blocked, effective_mode == "shadow", mode=effective_mode))
         if not (result.blocked and effective_mode == "block"):
             return _Decision(False, effective_mode)
+        return result, effective_mode, rules
+
+    def _decide(
+        self, text: str, hook: HookLabel, tool_name: str | None, metadata: dict[str, Any], tool_input: Any = None,
+    ) -> _Decision:
+        checked = self._checked(text, hook, tool_name, metadata)
+        if isinstance(checked, _Decision):
+            return checked
+        result, effective_mode, rules = checked
         try:
             returned = run_handlers(
                 rules, self._context(result, text, hook, tool_name, metadata, tool_input), lambda: _CONTINUED
+            )
+        except _DefaultBlock:
+            return _Decision(True, effective_mode)
+        return _handled(returned, effective_mode)
+
+    async def _adispatch(
+        self, checked: _Decision | tuple[BlockResult, FirewallMode, Rules], text: str, hook: HookLabel,
+        tool_name: str | None, metadata: dict[str, Any], tool_input: Any = None,
+    ) -> _Decision:
+        """Decide a checked text with handlers that may be ``async def``."""
+        if isinstance(checked, _Decision):
+            return checked
+        result, effective_mode, rules = checked
+
+        async def continued() -> Any:
+            return _CONTINUED
+
+        try:
+            returned = await run_handlers_async(
+                rules, self._context(result, text, hook, tool_name, metadata, tool_input), continued
             )
         except _DefaultBlock:
             return _Decision(True, effective_mode)
@@ -298,9 +332,15 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         self, text: str, hook: HookLabel, request: Any, tool_name: str | None = None,
         key: VerdictKey | None = None, tool_input: Any = None,
     ) -> _Decision:
-        if not isinstance(self.firewall, AsyncFirewall):
-            return self._classify_decision(text, hook, request, tool_name, key, tool_input)
         metadata = self._metadata(request)
+        if not isinstance(self.firewall, AsyncFirewall):
+            if self.background and text.strip():
+                return self._classify_decision(text, hook, request, tool_name, key, tool_input)
+            decision = await self._adispatch(
+                self._checked(text, hook, tool_name, metadata), text, hook, tool_name, metadata, tool_input
+            )
+            self._remember_verdict(key, decision)
+            return decision
         decide = partial(self._adecide, self.firewall, text, hook, tool_name, metadata, tool_input)
         if self.background and text.strip():
             pending = self.firewall._pending.submit(decide, conversation_id(metadata), background=True)
@@ -333,17 +373,9 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         await self._aobserve(ClassifyEvent(hook, tool_name, text, result, result.blocked, effective_mode == "shadow", mode=effective_mode))
         if not (result.blocked and effective_mode == "block"):
             return _Decision(False, effective_mode)
-
-        async def continued() -> Any:
-            return _CONTINUED
-
-        try:
-            returned = await run_handlers_async(
-                rules, self._context(result, text, hook, tool_name, metadata, tool_input), continued
-            )
-        except _DefaultBlock:
-            return _Decision(True, effective_mode)
-        return _handled(returned, effective_mode)
+        return await self._adispatch(
+            (result, effective_mode, rules), text, hook, tool_name, metadata, tool_input
+        )
 
     def _defers(self) -> bool:
         return self.parallel and not self.background
@@ -362,7 +394,17 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
                 partial(self._adecide, self.firewall, text, hook, tool_name, metadata),
                 conversation_id(metadata),
             )
-        return asyncio.wrap_future(self._submit(text, hook, request, tool_name))
+        metadata = self._metadata(request)
+        checked = asyncio.wrap_future(
+            self._sync_firewall()._pending.submit(
+                partial(self._checked, text, hook, tool_name, metadata), conversation_id(metadata)
+            )
+        )
+
+        async def decided() -> _Decision:
+            return await self._adispatch(await checked, text, hook, tool_name, metadata)
+
+        return asyncio.ensure_future(decided())
 
     def _result_key(self, request: Any, tool_call_id: str, text: str) -> tuple[str | None, str, str]:
         """Bind a pending tool verdict to the result it classified."""
@@ -438,11 +480,19 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
 
     @staticmethod
     def _model_reply(decision: _Decision) -> Any:
-        """The model's turn for an enforced decision: a handler's reply, or the safe message."""
+        """The model's turn for an enforced decision: a handler's reply, or the safe message.
+
+        A LangGraph ``Command`` is returned beside an empty turn, which is how a
+        model call hands one to the graph.
+        """
         reply = decision.reply
         if reply is None:
             return AIMessage(content=SAFE_OUTPUT_MESSAGE)
-        return reply if isinstance(reply, AIMessage | Command) else AIMessage(content=_reply_text(reply))
+        if isinstance(reply, Command):
+            return ExtendedModelResponse(
+                model_response=ModelResponse(result=[AIMessage(content="")]), command=reply
+            )
+        return reply if isinstance(reply, AIMessage) else AIMessage(content=_reply_text(reply))
 
     def _tool_reply(
         self, decision: _Decision, tool_call_id: str, name: str | None, message_id: str | None = None,
@@ -452,7 +502,11 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         if reply is None:
             return self._denial(tool_call_id, name, message_id)
         if isinstance(reply, ToolMessage):
-            return reply
+            return reply.model_copy(update={
+                "tool_call_id": tool_call_id,
+                "name": reply.name if name is None else name,
+                "id": reply.id if message_id is None else message_id,
+            })
         return ToolMessage(content=_reply_text(reply), tool_call_id=tool_call_id, name=name, id=message_id)
 
     @staticmethod
@@ -513,6 +567,8 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
                     decision = self._classify_decision(message.text, HookLabel.LLM_OUTPUT, request)
                     if decision.enforce:
                         message = self._model_reply(decision)
+                        if isinstance(message, ExtendedModelResponse):
+                            return message
                 result.append(message)
             response.result = result
         return response
@@ -542,6 +598,8 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
                     decision = await self._aclassify_decision(message.text, HookLabel.LLM_OUTPUT, request)
                     if decision.enforce:
                         message = self._model_reply(decision)
+                        if isinstance(message, ExtendedModelResponse):
+                            return message
                 result.append(message)
             response.result = result
         return response
@@ -830,7 +888,7 @@ def _with_protection(
         current = existing[0]
         conflicts = [
             attribute
-            for attribute in ("mode", "fail_open", "max_blocked_attempts", "parallel")
+            for attribute in ("mode", "fail_open", "max_blocked_attempts", "parallel", "outcomes")
             if getattr(current, attribute) != getattr(requested, attribute)
         ]
         if current.on_classify is not requested.on_classify:

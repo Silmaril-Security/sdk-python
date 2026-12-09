@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from silmaril_security.sdk.exceptions import FirewallMiddlewareError
-from silmaril_security.sdk.hooks import hook_value
+from silmaril_security.sdk.hooks import HookLabel, hook_value
 from silmaril_security.sdk.types import BlockResult, OutcomeContext, OutcomeHandler, Outcomes
 
 SECURITY_OUTCOMES = (
@@ -25,6 +25,7 @@ SECURITY_OUTCOMES = (
 )
 RESERVED_OUTCOMES = (*SECURITY_OUTCOMES, "benign", "clean", "abuse", "constructor")
 _SLUG = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_HOOK_LABELS = frozenset(label.value for label in HookLabel)
 _Result = TypeVar("_Result")
 
 
@@ -63,11 +64,16 @@ def _valid_rule(slug: Any, declared: Any) -> Rule:
         raise ValueError(f"Firewall: custom outcome {slug} needs a non-blank prompt")
     if handler is not None and not callable(handler):
         raise ValueError(f"Firewall: the handler of outcome {slug} must be callable")
-    return Rule(
-        prompt=prompt,
-        hooks=None if hooks is None else frozenset(filter(None, map(hook_value, hooks))),
-        handler=handler,
-    )
+    return Rule(prompt=prompt, hooks=None if hooks is None else _valid_hooks(slug, hooks), handler=handler)
+
+
+def _valid_hooks(slug: str, hooks: Any) -> frozenset[str]:
+    labels = None if isinstance(hooks, str | bytes) else {hook_value(hook) for hook in hooks}
+    if not labels or not labels <= _HOOK_LABELS:
+        raise ValueError(
+            f"Firewall: the hooks of outcome {slug} must be a non-empty list of hook labels"
+        )
+    return frozenset(labels)
 
 
 def rules_for(rules: Rules, hook: Any) -> Rules:
@@ -112,13 +118,18 @@ def _enforced(result: BlockResult) -> bool:
 
 
 class _Continuation:
-    """One handler's ``call_next``: usable once, without overrides."""
+    """One handler's ``call_next``: usable once, without overrides.
+
+    It keeps what continuing produced, so a handler that returns nothing after
+    continuing gets that result, or that failure, rather than None.
+    """
 
     def __init__(self, outcome: str, proceed: Callable[[], Any]) -> None:
         self._outcome = outcome
         self._proceed = proceed
         self.called = False
         self.value: Any = None
+        self.error: BaseException | None = None
 
     def __call__(self, *overrides: Any, **named: Any) -> Any:
         if overrides or named:
@@ -128,7 +139,16 @@ class _Continuation:
                 f"the {self._outcome} handler called call_next() more than once"
             )
         self.called = True
-        self.value = self._proceed()
+        try:
+            self.value = self._proceed()
+        except BaseException as error:
+            self.error = error
+            raise
+        return self.value
+
+    def result(self) -> Any:
+        if self.error is not None:
+            raise self.error
         return self.value
 
 
@@ -160,14 +180,14 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
         outcome = triggered[index]
         call_next = _Continuation(outcome, lambda: run(index + 1))
         returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
-        if inspect.isawaitable(returned):
+        continued = call_next.called and returned is call_next.value
+        if inspect.isawaitable(returned) and not continued:
             if inspect.iscoroutine(returned):
                 returned.close()
             raise FirewallMiddlewareError(
                 f"the {outcome} handler is asynchronous; use AsyncFirewall or its async adapters"
             )
-        # A handler that calls call_next() and returns nothing still continues.
-        return call_next.value if returned is None and call_next.called else returned
+        return call_next.result() if returned is None and call_next.called else returned
 
     return run(0)
 
@@ -198,18 +218,27 @@ async def run_handlers_async(
 
 
 class _once:
-    """An awaitable that runs its coroutine at most once and can be awaited again."""
+    """An awaitable that runs its coroutine at most once and can be awaited again.
+
+    A later await gets the same result, or the same failure.
+    """
 
     def __init__(self, coroutine: Awaitable[Any]) -> None:
         self._coroutine = coroutine
         self._done = False
         self._value: Any = None
+        self._error: BaseException | None = None
 
     def __await__(self) -> Any:
         return self._resolve().__await__()
 
     async def _resolve(self) -> Any:
         if not self._done:
-            self._value = await self._coroutine
             self._done = True
+            try:
+                self._value = await self._coroutine
+            except BaseException as error:
+                self._error = error
+        if self._error is not None:
+            raise self._error
         return self._value

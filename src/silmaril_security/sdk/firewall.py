@@ -175,6 +175,19 @@ def _block_result_from_json(
     )
 
 
+def _refused_outcomes(
+    payload: Mapping[str, Any], error: SilmarilApiError
+) -> OutcomesCompatibilityError | None:
+    """A request with custom outcomes that the deployment refused as invalid.
+
+    Fail-open adapters let an API error through, and a rule the deployment
+    refuses would otherwise switch every check off without anyone noticing.
+    """
+    if "outcomes" not in payload or error.status != 422:
+        return None
+    return OutcomesCompatibilityError(f"the deployment refused the request: {error.body[:300]}")
+
+
 def _triggered_outcomes_from_json(item: Mapping[str, Any]) -> tuple[str, ...] | None:
     outcomes = item.get("outcomes")
     if outcomes is None:
@@ -799,7 +812,7 @@ class Firewall:
         )
         if not joined or output is None:
             return cast(_Result, enforced)
-        generated = output(result)
+        generated = output(enforced)
         return cast(
             _Result,
             self._enforce(
@@ -822,8 +835,11 @@ class Firewall:
         and the operation that ``protect()`` runs is not awaited.
         Calling this from a callback for a check on this queue raises
         `RuntimeError` because that check is still running.
+        Raises `OutcomesCompatibilityError` once when a background check's
+        custom outcomes were not evaluated.
         """
         self._pending.drain()
+        self._pending.unevaluated.raise_once()
 
     def as_langchain_handler(self, **options: Any) -> Any:
         """Create a synchronous LangChain callback handler."""
@@ -892,6 +908,22 @@ class Firewall:
         )
 
     def _decide(
+        self,
+        payload: dict[str, Any],
+        *,
+        expected_length: int,
+        mode: FirewallMode | None,
+        review: ReviewLevel | None,
+    ) -> list[BlockResult]:
+        try:
+            return self._answer(payload, expected_length=expected_length, mode=mode, review=review)
+        except SilmarilApiError as error:
+            refused = _refused_outcomes(payload, error)
+            if refused is None:
+                raise
+            raise refused from error
+
+    def _answer(
         self,
         payload: dict[str, Any],
         *,

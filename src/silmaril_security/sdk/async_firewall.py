@@ -56,6 +56,7 @@ from silmaril_security.sdk.firewall import (
     _effective_review,
     _enforces,
     _new_classify_event,
+    _refused_outcomes,
     _retry_after_seconds,
     _retry_budget,
     _single_payload,
@@ -506,7 +507,7 @@ class AsyncFirewall:
         enforced = await decide_beside(pending, running, decide)
         if not joined or output is None:
             return cast(_Result, enforced)
-        generated = output(joined[0])
+        generated = output(enforced)
 
         async def keep() -> Any:
             return enforced
@@ -533,6 +534,7 @@ class AsyncFirewall:
         and the operation that ``protect()`` runs is not awaited.
         """
         await self._pending.drain(asyncio.current_task())
+        self._pending.unevaluated.raise_once()
 
     def as_async_langchain_handler(self, **options: Any) -> Any:
         """Create an asynchronous LangChain callback handler sharing this client."""
@@ -597,6 +599,24 @@ class AsyncFirewall:
         )
 
     async def _decide(
+        self,
+        payload: dict[str, Any],
+        *,
+        expected_length: int,
+        mode: FirewallMode | None,
+        review: ReviewLevel | None,
+    ) -> list[BlockResult]:
+        try:
+            return await self._answer(
+                payload, expected_length=expected_length, mode=mode, review=review
+            )
+        except SilmarilApiError as error:
+            refused = _refused_outcomes(payload, error)
+            if refused is None:
+                raise
+            raise refused from error
+
+    async def _answer(
         self,
         payload: dict[str, Any],
         *,
