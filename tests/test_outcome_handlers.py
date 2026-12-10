@@ -1084,6 +1084,21 @@ async def test_an_async_handler_that_returns_call_next_without_awaiting_it_conti
     assert await runtime.call("protect", operation("async", "answer"), text="event") == "answer"
 
 
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("error:coroutine .* was never awaited:RuntimeWarning")
+async def test_a_continuation_that_could_not_start_fails_with_its_own_error():
+    async def off_the_loop(_ctx: Any, call_next: Any) -> Any:
+        try:
+            await asyncio.to_thread(call_next)
+        except RuntimeError:
+            return None
+
+    runtime = connect("async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": off_the_loop}})
+
+    with pytest.raises(RuntimeError, match="event loop"):
+        await runtime.call("protect", operation("async", "answer"), text="event")
+
+
 def test_outcomes_that_are_not_a_mapping_are_refused():
     with pytest.raises(ValueError, match="must be a mapping of slug to rule"):
         Firewall(api_key="sk", api_url="https://api.test.invalid", outcomes=[("scraping", SCRAPING)])

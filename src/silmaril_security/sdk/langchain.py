@@ -596,6 +596,8 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         """Wait for every check queued on this handler, foreground or background.
 
         Parallel and background checks are queued; sequential checks are not.
+        Raises `OutcomesCompatibilityError` when a background check's custom
+        outcomes were not evaluated while this flush waited.
         """
         with self._pending.unevaluated.flushing():
             await self._pending.drain(asyncio.current_task())

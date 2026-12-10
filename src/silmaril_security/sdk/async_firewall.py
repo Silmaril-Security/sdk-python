@@ -527,6 +527,8 @@ class AsyncFirewall(OutcomeLayers):
         ``protect()`` and the parallel or background checks of framework handlers
         are queued. Direct ``classify()`` and ``classify_batch()`` calls are not,
         and the operation that ``protect()`` runs is not awaited.
+        Raises `OutcomesCompatibilityError` when a background check's custom
+        outcomes were not evaluated while this flush waited.
         """
         with self._pending.unevaluated.flushing():
             await self._pending.drain(asyncio.current_task())

@@ -63,7 +63,7 @@ class OutcomesCompatibilityError(Exception):
 
 
 class FirewallMiddlewareError(Exception):
-    """Raised when an outcome handler misuses ``call_next()`` or ``ctx.respond()``."""
+    """Raised when an outcome handler is misused or its outcome threads are all busy."""
 
 
 class FirewallBlockedException(Exception):

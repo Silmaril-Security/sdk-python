@@ -323,7 +323,12 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
 
 def _started(continuation: Awaitable[Any]) -> asyncio.Task[Any]:
     """Continue once, as a task every awaiter shares, whether or not the handler awaits it."""
-    task = asyncio.ensure_future(continuation)
+    try:
+        task = asyncio.ensure_future(continuation)
+    except BaseException:
+        if inspect.iscoroutine(continuation):
+            continuation.close()
+        raise
     task.add_done_callback(lambda done: done.cancelled() or done.exception())
     return task
 
@@ -373,6 +378,8 @@ async def run_handlers_async(
         finally:
             call_next.finished = True
         if call_next.called and (returned is None or returned is call_next.value):
+            if call_next.error is not None:
+                raise call_next.error
             if call_next.value.cancelled() and not _cancelling():
                 event.block()
             return await call_next.value

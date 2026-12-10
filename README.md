@@ -724,7 +724,7 @@ event for that conversation.
 - `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
 - `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them or refused them. Fail-open adapters propagate it.
-- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; and when a handler answers a protected tool's tool call with a `Command`.
+- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; when a handler answers a protected tool's tool call with a `Command`; when a synchronous handler under an async client returns a value after calling `call_next()`; and when every outcome thread is busy, so a queued check's handlers cannot start.
 
 `PromptBlockedException` and `BatchPromptBlockedException` remain deprecated
 exports in 0.7.0. At runtime they are the same objects as
