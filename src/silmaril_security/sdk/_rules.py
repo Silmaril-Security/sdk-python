@@ -26,7 +26,7 @@ SECURITY_OUTCOMES = (
 )
 RESERVED_OUTCOMES = (*SECURITY_OUTCOMES, "benign", "clean", "abuse", "constructor")
 _SLUG = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_HOOK_LABELS = frozenset(label.value for label in HookLabel)
+_HOOK_LABELS = frozenset(label.value for label in HookLabel) - {HookLabel.UNKNOWN.value}
 _Result = TypeVar("_Result")
 
 
@@ -46,18 +46,22 @@ def snapshot_outcomes(outcomes: Outcomes | None) -> Outcomes | None:
     if outcomes is None or not isinstance(outcomes, Mapping):
         return outcomes
     return {
-        slug: {
-            **declared,
-            **(
-                {"hooks": type(declared["hooks"])(declared["hooks"])}
-                if isinstance(declared.get("hooks"), list | set)
-                else {}
-            ),
-        }
+        slug: {**declared, **({"hooks": _owned_hooks(declared["hooks"])} if "hooks" in declared else {})}
         if isinstance(declared, Mapping)
         else declared
         for slug, declared in outcomes.items()
     }
+
+
+def _owned_hooks(hooks: Any) -> Any:
+    """Hooks the rule owns: a list or set copied, an immutable tuple kept, any other iterable read once."""
+    if isinstance(hooks, list):
+        return list(hooks)
+    if isinstance(hooks, set):
+        return set(hooks)
+    if isinstance(hooks, Iterable) and not isinstance(hooks, str | bytes | Mapping | tuple | frozenset):
+        return tuple(hooks)
+    return hooks
 
 
 def merge_outcomes(*layers: Outcomes | None) -> Rules:
@@ -150,7 +154,7 @@ def dispatch_order(rules: Rules, result: BlockResult) -> tuple[str, ...]:
     triggered = triggered_outcomes(result)
     builtin = [slug for slug in SECURITY_OUTCOMES if slug in triggered]
     declared = [slug for slug in rules if slug in triggered and slug not in SECURITY_OUTCOMES]
-    undeclared = [slug for slug in triggered if slug not in SECURITY_OUTCOMES and slug not in rules]
+    undeclared = [slug for slug in dict.fromkeys(triggered) if slug not in SECURITY_OUTCOMES and slug not in rules]
     return (*builtin, *declared, *undeclared)
 
 
@@ -240,7 +244,9 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
             if inspect.iscoroutine(returned):
                 returned.close()
             raise FirewallMiddlewareError(
-                f"the {outcome} handler is asynchronous; use AsyncFirewall or its async adapters"
+                f"the {outcome} handler returned an awaitable after call_next(), which a synchronous client cannot await"
+                if call_next.called
+                else f"the {outcome} handler is asynchronous; use AsyncFirewall or its async adapters"
             )
         if returned is not None:
             return returned
@@ -256,6 +262,12 @@ def _started(continuation: Awaitable[Any]) -> asyncio.Task[Any]:
     task = asyncio.ensure_future(continuation)
     task.add_done_callback(lambda done: done.cancelled() or done.exception())
     return task
+
+
+def _cancelling() -> bool:
+    """Whether the running task is itself being cancelled."""
+    task = asyncio.current_task()
+    return task is not None and bool(getattr(task, "cancelling", lambda: 0)())
 
 
 async def _abandon(call_next: _Continuation) -> None:
@@ -287,7 +299,8 @@ async def run_handlers_async(
         call_next = _Continuation(outcome, lambda: _started(run(index + 1)))
         try:
             returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
-            if inspect.isawaitable(returned):
+            synchronous = not inspect.isawaitable(returned)
+            if not synchronous:
                 returned = await returned
         except BaseException:
             await _abandon(call_next)
@@ -295,10 +308,17 @@ async def run_handlers_async(
         finally:
             call_next.finished = True
         if call_next.called and (returned is None or returned is call_next.value):
+            if call_next.value.cancelled() and not _cancelling():
+                event.block()
             return await call_next.value
+        await _abandon(call_next)
         if returned is None:
             event.block()
-        await _abandon(call_next)
+        if synchronous and call_next.called:
+            raise FirewallMiddlewareError(
+                f"the {outcome} handler used call_next() synchronously; under an async client it returns a"
+                " pending task, so make the handler async def or return call_next() itself"
+            )
         return returned
 
     return await run(0)

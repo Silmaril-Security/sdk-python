@@ -864,11 +864,90 @@ async def test_a_batch_is_refused_only_when_an_items_hook_would_send_custom_outc
     assert len(runtime.payloads) == 1
 
 
-def test_hooks_may_be_any_iterable_of_hook_labels():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_hooks_may_be_any_iterable_of_hook_labels_and_are_kept(kind):
     from collections import deque
 
-    Firewall(
-        api_key="sk",
-        api_url="https://api.test.invalid",
-        outcomes={"bulk_export": {"prompt": EXPORT, "hooks": deque([HookLabel.TOOL_CALL])}},
+    shared = deque([HookLabel.TOOL_CALL])
+    runtime = connect(
+        kind,
+        [CLEAN, CLEAN, CLEAN],
+        outcomes={
+            "bulk_export": {"prompt": EXPORT, "hooks": shared},
+            "scraping": {"prompt": SCRAPING, "hooks": iter([HookLabel.TOOL_CALL])},
+        },
     )
+    shared.append(HookLabel.USER_INPUT)
+
+    await runtime.call("classify", "event", hook=HookLabel.TOOL_CALL)
+    await runtime.call("classify", "event", hook=HookLabel.TOOL_CALL)
+    await runtime.call("classify", "event", hook=HookLabel.USER_INPUT)
+
+    assert [payload.get("outcomes") for payload in runtime.payloads] == [
+        {"bulk_export": EXPORT, "scraping": SCRAPING},
+        {"bulk_export": EXPORT, "scraping": SCRAPING},
+        None,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_async_handler_whose_call_next_timed_out_keeps_the_block():
+    async def impatient(_ctx: Any, call_next: Any) -> None:
+        try:
+            await asyncio.wait_for(call_next(), 0.01)
+        except asyncio.TimeoutError:
+            return None
+
+    async def slow() -> str:
+        await asyncio.sleep(1)
+        return "late"
+
+    runtime = connect("async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": impatient}})
+
+    with pytest.raises(FirewallBlockedException):
+        await runtime.client.protect(slow, text="event")
+
+
+@pytest.mark.asyncio
+async def test_a_synchronous_handler_that_uses_call_nexts_value_under_the_async_client_is_refused():
+    ran: list[Any] = []
+
+    def wrap(_ctx: Any, call_next: Any) -> str:
+        return f"wrapped:{call_next()!r}"
+
+    runtime = connect("async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": wrap}})
+
+    with pytest.raises(FirewallMiddlewareError, match="async def"):
+        await runtime.call("protect", operation("async", ran=ran), text="event")
+
+
+def test_a_rule_cannot_target_the_unknown_hook():
+    with pytest.raises(ValueError, match="hook labels"):
+        Firewall(
+            api_key="sk",
+            api_url="https://api.test.invalid",
+            outcomes={"scraping": {"prompt": SCRAPING, "hooks": [HookLabel.UNKNOWN]}},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_iterator_hooks_on_a_call_are_read_once_and_kept(kind):
+    runtime = connect(kind, [triggered("scraping")])
+    seen: list[str] = []
+
+    def handler(ctx: Any, call_next: Any) -> Any:
+        seen.append(ctx.outcome)
+        return "replaced"
+
+    returned = await runtime.call(
+        "protect",
+        operation(kind),
+        text="event",
+        hook=HookLabel.TOOL_CALL,
+        outcomes={"scraping": {"prompt": SCRAPING, "hooks": iter([HookLabel.TOOL_CALL]), "handler": handler}},
+    )
+
+    assert returned == "replaced" and seen == ["scraping"]
+    assert runtime.payloads[0]["outcomes"] == {"scraping": SCRAPING}

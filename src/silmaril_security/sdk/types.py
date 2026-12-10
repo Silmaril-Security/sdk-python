@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, TypedDict
 
@@ -123,7 +123,7 @@ reaches the caller unchanged. `AsyncFirewall` accepts ``async def`` handlers.
 class OutcomeRule(TypedDict, total=False):
     prompt: str
     """What the outcome means. Required for a custom outcome; not allowed on a built-in one."""
-    hooks: Sequence[HookLabel | str]
+    hooks: Iterable[HookLabel | str]
     """Limits the rule to calls with one of these hooks."""
     handler: OutcomeHandler
     """Defaults to blocking."""
