@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -533,6 +534,16 @@ def test_a_remembered_verdict_is_keyed_by_the_rules_its_check_is_enforced_under(
         for value in range(5)
     }
     assert len(discarded) == 5
+
+    @dataclass
+    class Approver:
+        approvals: list[str]
+
+        def __call__(self, ctx: Any, call_next: Any) -> Any:
+            return call_next()
+
+    unhashable = {"scraping": {"prompt": SCRAPING, "handler": Approver([])}}
+    assert firewall()._outcomes_hash("user_input", unhashable) == firewall()._outcomes_hash("user_input", unhashable)
 
 
 @pytest.mark.asyncio

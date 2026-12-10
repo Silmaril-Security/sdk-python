@@ -436,7 +436,9 @@ client's on outcome threads it reuses and adds while every one is busy, so a
 handler that waits on a person or calls the client again never holds a slot
 other checks need. `flush()` does not wait for them, and the run they belong to
 joins them at its next boundary. A run that fails cancels the handlers it has
-not joined; a synchronous handler already running finishes on its thread.
+not joined; a synchronous handler already running finishes on its thread, and
+the interpreter waits for it at exit, so an audit write is not cut short. Give
+a handler that waits on a person a timeout.
 
 In `AsyncFirewall.protect()`, a failure of the operation ends the call at once
 while the verdict is pending. Once the verdict has arrived, the failure reaches

@@ -130,14 +130,14 @@ def wire_outcomes(rules: Rules) -> dict[str, str] | None:
     return prompts or None
 
 
-def _handler_id(handler: Any) -> int:
+def _handler_id(handler: Any) -> int | str:
     with _HANDLER_LOCK:
         try:
             known = _HANDLER_IDS.get(handler)
             if known is None:
                 known = _HANDLER_IDS[handler] = next(_HANDLER_COUNT)
         except TypeError:
-            return next(_HANDLER_COUNT)
+            return f"object {id(handler)}"
         return known
 
 
