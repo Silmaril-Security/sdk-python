@@ -24,7 +24,8 @@
 - `flush()` can now raise: it raises the `OutcomesCompatibilityError` of a
   background check whose custom outcomes the deployment did not evaluate. It
   also waits for the outcome handlers of queued checks, which run on up to
-  2,048 threads.
+  2,048 threads; when all are busy, a further check's handlers fail with
+  `FirewallMiddlewareError` instead of waiting.
 - `protect_langchain_runnable()` replies with a handler's result from
   `invoke()`, streams and `batch()`. A reply to a step nested inside a protected
   runnable that is neither a chat model nor a tool is the block it stands for.

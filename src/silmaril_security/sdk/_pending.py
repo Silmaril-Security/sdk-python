@@ -11,10 +11,10 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from threading import Lock, Thread, local
+from threading import BoundedSemaphore, Lock, Thread, local
 from typing import Any, TypeVar
 
-from silmaril_security.sdk.exceptions import OutcomesCompatibilityError
+from silmaril_security.sdk.exceptions import FirewallMiddlewareError, OutcomesCompatibilityError
 
 LOG = logging.getLogger("silmaril_security.sdk")
 
@@ -161,6 +161,7 @@ class PendingVerdicts:
             max_workers=max_concurrent, thread_name_prefix="silmaril-classify"
         )
         self._deciders = ThreadPoolExecutor(max_workers=MAX_OUTCOME_THREADS, thread_name_prefix="silmaril-outcome")
+        self._capacity = BoundedSemaphore(MAX_OUTCOME_THREADS)
         self._lock = Lock()
         self._worker = local()
         self._depths = _Depths(max_concurrent, max_queued)
@@ -243,7 +244,7 @@ class PendingVerdicts:
                     if nested:
                         Thread(target=run, args=(done,), name="silmaril-outcome-nested").start()
                     else:
-                        self._deciders.submit(run, done)
+                        self._on_pool(run, done)
                     return
             except BaseException as error:
                 if decided.set_running_or_notify_cancel():
@@ -254,6 +255,24 @@ class PendingVerdicts:
         classified.add_done_callback(start)
         decided.add_done_callback(lambda done: done.cancelled() and classified.cancel())
         return decided
+
+    def _on_pool(self, run: Callable[[Future[Any]], None], done: Future[Any]) -> None:
+        if not self._capacity.acquire(blocking=False):
+            raise FirewallMiddlewareError(
+                f"{MAX_OUTCOME_THREADS} outcome handlers are already running; this check's handlers cannot start"
+            )
+
+        def released() -> None:
+            try:
+                run(done)
+            finally:
+                self._capacity.release()
+
+        try:
+            self._deciders.submit(released)
+        except BaseException:
+            self._capacity.release()
+            raise
 
     def _forget(self, done: Future[Any]) -> None:
         with self._lock:

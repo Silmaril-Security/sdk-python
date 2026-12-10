@@ -435,8 +435,10 @@ In parallel mode an adapter queues only the classification and its
 client's on up to 2,048 outcome threads, so a handler that waits on a person or
 calls the client again never holds a slot other checks need. A check a handler
 starts in its own context, directly or through LangChain or
-`asyncio.to_thread`, which carry it, is decided on its own thread, so a handler
-waiting on it cannot be stuck behind a full pool. `flush()` waits for
+`asyncio.to_thread`, which carry it, is decided on its own thread. When all
+2,048 are busy, a further check's handlers fail at once with
+`FirewallMiddlewareError` instead of waiting, so a full pool never hangs a
+call. `flush()` waits for
 running handlers too, and a handler cannot call `flush()` itself. The run a handler belongs to joins it at its next boundary. A
 run that fails cancels the handlers it has not joined; a synchronous handler
 already running finishes on its thread, and the interpreter waits for it at

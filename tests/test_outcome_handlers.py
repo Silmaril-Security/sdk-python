@@ -1084,6 +1084,54 @@ def test_a_check_a_handler_starts_on_another_thread_does_not_deadlock():
     assert decided.result(15) == "inner"
 
 
+def test_a_check_whose_handlers_find_every_outcome_worker_busy_fails_instead_of_waiting(monkeypatch):
+    monkeypatch.setattr(_pending, "MAX_OUTCOME_THREADS", 1)
+    pending = PendingVerdicts(1, 1)
+    release = threading.Event()
+
+    def blocked_handler(_verdict: str) -> str:
+        release.wait(5)
+        return "first"
+
+    first_classified: Future[str] = Future()
+    first = pending.then(first_classified, blocked_handler, lambda _verdict: True)
+    first_classified.set_result("verdict")
+    second_classified: Future[str] = Future()
+    second = pending.then(second_classified, lambda verdict: verdict, lambda _verdict: True)
+    second_classified.set_result("verdict")
+
+    with pytest.raises(FirewallMiddlewareError, match="1 outcome handlers are already running"):
+        second.result(5)
+    release.set()
+    assert first.result(5) == "first"
+    third_classified: Future[str] = Future()
+    third = pending.then(third_classified, lambda verdict: verdict, lambda _verdict: True)
+    third_classified.set_result("third")
+    assert third.result(5) == "third"
+
+
+def test_a_check_handed_to_another_thread_fails_rather_than_waits_when_the_pool_is_full(monkeypatch):
+    monkeypatch.setattr(_pending, "MAX_OUTCOME_THREADS", 1)
+    pending = PendingVerdicts(1, 1)
+    inner_classified: Future[str] = Future()
+
+    def inner_check() -> str:
+        inner = pending.then(inner_classified, lambda verdict: verdict, lambda _verdict: True)
+        inner_classified.set_result("inner")
+        return inner.result(5)
+
+    def outer(_verdict: str) -> str:
+        with ThreadPoolExecutor(1) as handoff:
+            return handoff.submit(inner_check).result(10)
+
+    outer_classified: Future[str] = Future()
+    decided = pending.then(outer_classified, outer, lambda _verdict: True)
+    outer_classified.set_result("outer")
+
+    with pytest.raises(FirewallMiddlewareError, match="already running"):
+        decided.result(15)
+
+
 def test_a_handler_cannot_flush_the_queue_it_runs_on():
     pending = PendingVerdicts(1, 2)
     classified: Future[str] = Future()
