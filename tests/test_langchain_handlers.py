@@ -24,7 +24,7 @@ from silmaril_security.sdk import (
     OutcomesCompatibilityError,
 )
 from silmaril_security.sdk.hooks import FirewallHook
-from silmaril_security.sdk.langchain import _OutcomeReply, protect_langchain_runnable
+from silmaril_security.sdk.langchain import _Gathered, _OutcomeReply, protect_langchain_runnable
 from silmaril_security.sdk.types import BlockResult
 
 KINDS = ["sync", "async"]
@@ -167,6 +167,36 @@ async def test_a_stream_yields_the_reply_as_its_only_chunk_direct_or_piped(kind)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [(AIMessage("Ask sales."), "Ask sales."), ({"ok": False, "reason": "señal"}, '{"ok": false, "reason": "señal"}')],
+)
+async def test_a_chat_models_reply_is_a_message_invoked_and_a_chunk_streamed(kind, reply, text):
+    rules = {"scraping": {"prompt": SCRAPING, "handler": replying(reply)}}
+
+    invoked = await invoke(kind, guarded(kind, rules, [triggered("scraping")]).runnable, "scrape")
+    streamed = await stream(kind, guarded(kind, rules, [triggered("scraping")]).runnable, "scrape")
+
+    assert isinstance(invoked, AIMessage) and invoked.content == text
+    assert [type(chunk) for chunk in streamed] == [AIMessageChunk]
+    assert (AIMessageChunk(content="") + streamed[0]).content == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_streamed_message_reply_keeps_its_tool_calls(kind):
+    call = {"name": "safe_lookup", "args": {"account": "a-1"}, "id": "call-1"}
+    reply = AIMessage("", tool_calls=[call], id="reply-1")
+    rules = {"scraping": {"prompt": SCRAPING, "handler": replying(reply)}}
+
+    (streamed,) = await stream(kind, guarded(kind, rules, [triggered("scraping")]).runnable, "scrape")
+
+    assert isinstance(streamed, AIMessageChunk) and streamed.id == "reply-1"
+    assert (AIMessageChunk(content="") + streamed).tool_calls == [{**call, "type": "tool_call"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
 async def test_batch_returns_each_reply_and_a_reply_after_streamed_output_is_the_block(kind):
     rules = {
         "scraping": {
@@ -288,6 +318,37 @@ async def test_outcomes_the_deployment_refuses_are_not_failed_open(kind):
     with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
         await invoke(kind, runtime.runnable, "attack prompt")
     assert runtime.model.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_forbidden_answer_with_outcomes_fails_open(kind):
+    runtime = connect(kind, [], answer=lambda _payload: (403, {"message": "Forbidden"}), outcomes={"scraping": SCRAPING})
+    model = CountingModel(responses=["model answer"])
+    runnable = protect_langchain_runnable(runtime.client, model, fail_open=True)
+
+    answer = await invoke(kind, runnable, "attack prompt")
+
+    assert answer.content == "model answer" and model.calls == 1
+    assert runtime.payloads[0]["outcomes"] == {"scraping": SCRAPING}
+
+
+def test_a_streamed_tool_input_is_gathered_as_the_tool_receives_it():
+    received: list[Any] = []
+
+    def lookup(query: str) -> str:
+        received.append(query)
+        return "rows"
+
+    tool = StructuredTool.from_function(func=lookup, name="lookup", description="Look up rows.")
+    chunks = [{"query": "first"}, {"query": "second"}, {"query": "third"}]
+    gathered = _Gathered()
+
+    list(tool.transform(iter(chunks)))
+    for chunk in chunks:
+        gathered.add(chunk)
+
+    assert gathered.value == {"query": received[0]} == {"query": "third"}
 
 
 @pytest.mark.asyncio

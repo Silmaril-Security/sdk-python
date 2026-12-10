@@ -30,7 +30,6 @@ from silmaril_security.sdk._thread_identity import (
     conversation_metadata,
     reject_conversation_options,
 )
-from silmaril_security.sdk._utils import extract_content_text
 from silmaril_security.sdk._verdicts import MAX_REMEMBERED, VerdictKey, verdict_key
 from silmaril_security.sdk.async_firewall import AsyncFirewall
 from silmaril_security.sdk.exceptions import (
@@ -56,9 +55,11 @@ try:
         ModelRequest,
         ModelResponse,
     )
-    from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.runnables.config import ensure_config
     from langgraph.types import Command
+
+    from silmaril_security.sdk._langchain_runnable import reply_text
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
         'Deep Agents support requires pip install "silmaril-security-sdk[deepagents]"'
@@ -101,13 +102,6 @@ class _Decision(NamedTuple):
 
 class _DefaultBlock(FirewallBlockedException):
     """An outcome is enforced with the middleware's own safe message."""
-
-
-def _reply_text(reply: Any) -> str:
-    """A reply as text where another message type is needed: a message's own text, anything else as JSON."""
-    if isinstance(reply, BaseMessage):
-        return extract_content_text(reply.content)
-    return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False, default=str)
 
 
 def _handled_by_rules(checked: _Decision | tuple[BlockResult, FirewallMode, Rules]) -> bool:
@@ -211,7 +205,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             raise ValueError("max_blocked_attempts must be positive")
         self.firewall = firewall
         self.outcomes = snapshot_outcomes(outcomes)
-        firewall._rules(None, self.outcomes)
+        merge_outcomes(firewall._outcomes, self.outcomes)
         self.mode = firewall._effective_mode(mode, None)
         self.fail_open = fail_open
         self.background = self.mode in ("shadow", "warn") and fail_open
@@ -461,13 +455,13 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         )
 
         async def decided() -> _Decision:
-            return await self._adispatch(await checked, text, hook, tool_name, metadata)
+            return await self._adispatch(await asyncio.shield(checked), text, hook, tool_name, metadata)
 
-        task = (
-            self.firewall._pending.track(decided(), checked)
-            if isinstance(self.firewall, AsyncFirewall)
-            else asyncio.ensure_future(decided())
-        )
+        if isinstance(self.firewall, AsyncFirewall):
+            task = self.firewall._pending.track(decided(), checked)
+        else:
+            task = asyncio.ensure_future(decided())
+            self._sync_firewall()._pending.hold(task)
         task.add_done_callback(_retrieve)
         return task
 
@@ -561,7 +555,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             return ExtendedModelResponse(
                 model_response=ModelResponse(result=[AIMessage(content="")]), command=reply
             )
-        return reply if isinstance(reply, AIMessage) else AIMessage(content=_reply_text(reply))
+        return reply if isinstance(reply, AIMessage) else AIMessage(content=reply_text(reply))
 
     def _tool_reply(
         self, decision: _Decision, tool_call_id: str, name: str | None, message_id: str | None = None,
@@ -577,7 +571,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
                 "name": reply.name if name is None else name,
                 "id": reply.id if message_id is None else message_id,
             })
-        return ToolMessage(content=_reply_text(reply), tool_call_id=tool_call_id, name=name, id=message_id)
+        return ToolMessage(content=reply_text(reply), tool_call_id=tool_call_id, name=name, id=message_id)
 
     @staticmethod
     def _withheld(message: Any, decision: _Decision | None = None) -> Any:
@@ -585,7 +579,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         reply = None if decision is None else decision.reply
         _not_a_command(reply)
         return message.model_copy(
-            update={"content": SAFE_TOOL_MESSAGE if reply is None else _reply_text(reply)}
+            update={"content": SAFE_TOOL_MESSAGE if reply is None else reply_text(reply)}
         )
 
     def _blocked_count(self, request: Any) -> int:

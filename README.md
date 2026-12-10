@@ -402,7 +402,12 @@ fw = Firewall(
   layers add rules; a repeated slug replaces the earlier rule in place, except
   that a later rule cannot drop the prompt of a custom outcome. A rule that
   names `hooks`, a non-empty list of `HookLabel` values, applies and is
-  sent only on calls with one of those hooks.
+  sent only on calls with one of those hooks. While such a rule has a
+  prompt, a `classify()` or `protect()` call without a hook raises
+  `ValueError` before anything is sent, because the API has no default hook to
+  match it against. A rule without a prompt that names hooks is not applied on
+  a call without a hook, so its outcome blocks there as any outcome without a
+  handler does.
 - Only `{slug: prompt}` is sent to the Firewall. Hooks and handlers stay in
   your process.
 - `mode` stays on the client, the adapter, or the call. There is no mode per
@@ -411,7 +416,7 @@ fw = Firewall(
 ### Handlers
 
 In Block mode a triggered outcome without a handler, declared or not (such as
-a built-in outcome without a rule or a tenant default), blocks before any
+a built-in outcome without a rule), blocks before any
 handler runs. Otherwise each triggered outcome's handler runs: rules without a
 prompt first, then custom outcomes, each in the order you declared them. A handler chooses one of three things:
 
@@ -438,12 +443,17 @@ starts in its own context, directly or through LangChain or
 `asyncio.to_thread`, which carry it, is decided on its own thread. When all
 2,048 are busy, a further check's handlers fail at once with
 `FirewallMiddlewareError` instead of waiting, so a full pool never hangs a
-call. `flush()` waits for
-running handlers too, and a handler cannot call `flush()` itself. The run a handler belongs to joins it at its next boundary. A
-run that fails cancels the handlers it has not joined; a synchronous handler
-already running finishes on its thread, and the interpreter waits for it at
-exit, so an audit write is not cut short. Give a handler that waits on a person
-a timeout.
+call. A check a handler starts counts against the same 2,048 and fails the
+same way. `flush()` waits for
+running handlers too, and a handler cannot call `flush()` itself. With the
+async Deep Agents hooks on a synchronous client, `flush()` also waits for
+handlers running on the event loop; call it with `asyncio.to_thread()` from
+that loop, since blocking the loop would keep them from finishing. The run a
+handler belongs to joins it at its next boundary. A run that fails cancels the
+handlers it has not joined, while its queued classifications still finish and
+report to `on_classify`; a synchronous handler already running finishes on its
+thread, and the interpreter waits for it at exit, so an audit write is not cut
+short. Give a handler that waits on a person a timeout.
 
 In `AsyncFirewall.protect()`, a failure of the operation ends the call at once
 while the verdict is pending. Once the verdict has arrived, the failure reaches
@@ -476,7 +486,7 @@ What a reply becomes:
 
 | Surface | Reply |
 | --- | --- |
-| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`), the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet, and `batch()` gives each input what `invoke()` would. A reply to a step nested inside a protected runnable that is neither a chat model nor a tool, such as a tool call inside a protected agent, is the `FirewallBlockedException` it stands for, as is a reply to output that already streamed. |
+| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: a message when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`): a message reply as given, a string as an `AIMessage`, and any other value as an `AIMessage` of its JSON; the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet, a chat model's as an `AIMessageChunk`, and `batch()` gives each input what `invoke()` would. A reply to a step nested inside a protected runnable that is neither a chat model nor a tool, such as a tool call inside a protected agent, is the `FirewallBlockedException` it stands for, as is a reply to output that already streamed. |
 | Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`. |
 | A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 
@@ -485,11 +495,16 @@ What a reply becomes:
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK raises `OutcomesCompatibilityError`
 instead of treating the answer as a pass. A 422 refuses them when its `detail`
-names them, in its text or in a validation error's `loc`. A call with custom
+text starts with `outcome`, `outcomes` or `custom outcomes`, as the Firewall's
+refusals do, or a validation error's `loc` names `outcomes`. A call with custom
 outcomes is never sent to version 1 of the classify API: when version 2 answers
-HTTP 403, 404, or 405, the error carries that response as its cause, and the
-next call tries version 2 again. Fail-open adapters propagate the error, and when the check ran in the background `flush()` raises it for
-every caller waiting at that moment; the next flush starts clean.
+HTTP 404 or 405, or 403 with API Gateway's missing-route answer
+(`{"message": "Missing Authentication Token"}`), the error carries that
+response as its cause, and the next call tries version 2 again. Any other 403,
+such as a revoked key, raises `SilmarilApiError`, which fail-open adapters let
+through. Fail-open adapters propagate `OutcomesCompatibilityError`, and when
+the check ran in the background `flush()` raises it for every flush waiting
+when the check failed; a later flush does not.
 
 ## Backend Decisions
 
@@ -700,7 +715,7 @@ event for that conversation.
 
 ## Errors
 
-- `SilmarilApiError`: raised when the firewall API responds with status 300 or higher, including redirects (`allow_redirects=False` / `follow_redirects=False`). Status 408, 429, 500, 502, 503, and 504 are retried first and raise this error once retries are exhausted. Status 403, 404, and 405 from `/v2/classify` raise it only when `/classify` also fails, with the `/classify` status and body. Carries `status`, `status_text`, and a 64 KiB-capped `body`. The default exception message omits the body.
+- `SilmarilApiError`: raised when the firewall API responds with status 300 or higher, including redirects (`allow_redirects=False` / `follow_redirects=False`). Status 408, 429, 500, 502, 503, and 504 are retried first and raise this error once retries are exhausted. Status 403, 404, and 405 from `/v2/classify` raise it only when `/classify` also fails, with the `/classify` status and body; a call with custom outcomes is not sent to `/classify`, and a 403 that is not API Gateway's missing-route answer raises it with the `/v2/classify` status and body. Carries `status`, `status_text`, and a 64 KiB-capped `body`. The default exception message omits the body.
 - `FirewallBlockedException`: raised by `classify()` and by LangChain handlers when a `"block"` action has effective Block mode. Carries `prompt_text`, `hook`, `tool_name`, and `result`, the `BlockResult` with the decision and its evidence. LangChain handlers set `run_id`, and direct client calls leave it `None`.
 - `BatchFirewallBlockedException`: raised by `classify_batch()` when one or more items are blocked under effective Block mode. Carries `blocked` (index, text, hook, tool name, and result for each blocked item) and `results` (the full batch).
 - `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.

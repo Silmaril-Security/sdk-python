@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -23,6 +24,7 @@ from silmaril_security.sdk._classify_contract import (
     ClassifyRoute,
     adapt_v1_response,
     is_fallback_status,
+    is_missing_route,
     is_v2_response,
     v1_items,
 )
@@ -75,6 +77,7 @@ DEFAULT_MAX_RETRIES = 5
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 _MAX_BACKOFF_SECONDS = 30.0
 _MAX_ERROR_BODY_BYTES = 1 << 16
+_OUTCOME_REFUSAL = re.compile(r"(?:custom )?outcomes?\b", re.ASCII)
 _LEGACY_RESPONSE_MODE: FirewallMode = "block"
 _MISSING = object()
 _BATCH_DEPRECATION = (
@@ -196,7 +199,7 @@ def _refused_outcomes(
 
 def _names_outcomes(detail: Any) -> bool:
     if isinstance(detail, str):
-        return "outcome" in detail.lower()
+        return _OUTCOME_REFUSAL.match(detail) is not None
     return isinstance(detail, list) and any(
         isinstance(item, Mapping) and isinstance(item.get("loc"), list) and "outcomes" in item["loc"]
         for item in detail
@@ -841,9 +844,10 @@ class Firewall(OutcomeLayers):
         are queued. Direct ``classify()`` and ``classify_batch()`` calls are not,
         and the operation that ``protect()`` runs is not awaited.
         Calling this from a callback for a check on this queue raises
-        `RuntimeError` because that check is still running.
-        Raises `OutcomesCompatibilityError` once when a background check's
-        custom outcomes were not evaluated.
+        `RuntimeError` because that check is still running, as does calling it
+        on an event loop that runs a queued check's handlers.
+        Raises `OutcomesCompatibilityError` when a background check's custom
+        outcomes were not evaluated while this flush waited.
         """
         with self._pending.unevaluated.flushing():
             self._pending.drain()
@@ -951,12 +955,12 @@ class Firewall(OutcomeLayers):
             try:
                 return decode(self._post_json(self._route.v2_url, body))
             except SilmarilApiError as error:
-                if not is_fallback_status(error.status):
-                    raise
-                if outcomes_sent:
+                if outcomes_sent and is_missing_route(error.status, error.body):
                     raise OutcomesCompatibilityError(
                         f"version 2 of the classify API answered HTTP {error.status}"
                     ) from error
+                if outcomes_sent or not is_fallback_status(error.status):
+                    raise
         results = decode(self._post_json(self._route.v1_url, body))
         self._route.legacy = True
         return results

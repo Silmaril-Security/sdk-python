@@ -16,7 +16,11 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import uuid4
 
-from silmaril_security.sdk._classify_contract import ClassifyRoute, is_fallback_status
+from silmaril_security.sdk._classify_contract import (
+    ClassifyRoute,
+    is_fallback_status,
+    is_missing_route,
+)
 from silmaril_security.sdk._pending import (
     DEFAULT_MAX_CONCURRENT,
     DEFAULT_MAX_QUEUED,
@@ -638,12 +642,12 @@ class AsyncFirewall(OutcomeLayers):
                 try:
                     return decode(await self._post_json(client, request))
                 except SilmarilApiError as error:
-                    if not is_fallback_status(error.status):
-                        raise
-                    if outcomes_sent:
+                    if outcomes_sent and is_missing_route(error.status, error.body):
                         raise OutcomesCompatibilityError(
                             f"version 2 of the classify API answered HTTP {error.status}"
                         ) from error
+                    if outcomes_sent or not is_fallback_status(error.status):
+                        raise
                 request = self._build_request(client, self._route.v1_url, content=request.content)
             results = decode(await self._post_json(client, request))
             self._route.legacy = True

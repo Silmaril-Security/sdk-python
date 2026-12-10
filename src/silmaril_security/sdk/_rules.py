@@ -122,6 +122,10 @@ def _valid_hooks(slug: str, hooks: Any) -> frozenset[str]:
 def rules_for(rules: Rules, hook: Any) -> Rules:
     """The rules that apply to a call with this hook. A rule that names hooks applies only to those."""
     label = hook_value(hook)
+    if not label:
+        limited = next((slug for slug, rule in rules.items() if rule.hooks is not None and rule.prompt is not None), None)
+        if limited is not None:
+            raise ValueError(f'Firewall: custom outcome "{limited}" is limited to hooks; pass a hook')
     return {
         slug: rule for slug, rule in rules.items() if rule.hooks is None or label in rule.hooks
     }
@@ -135,13 +139,20 @@ def wire_outcomes(rules: Rules) -> dict[str, str] | None:
 
 def _handler_id(handler: Any) -> int:
     with _HANDLER_LOCK:
-        try:
-            known = _HANDLER_IDS.get(handler)
-            if known is None:
-                known = _HANDLER_IDS[handler] = next(_HANDLER_COUNT)
-            return known
-        except TypeError:
+        if not _weakly_keyable(handler):
             return _held_handler_id(handler)
+        known = _HANDLER_IDS.get(handler)
+        if known is None:
+            known = _HANDLER_IDS[handler] = next(_HANDLER_COUNT)
+        return known
+
+
+def _weakly_keyable(handler: Any) -> bool:
+    try:
+        hash(handler)
+    except TypeError:
+        return False
+    return bool(type(handler).__weakrefoffset__)
 
 
 def _held_handler_id(handler: Any) -> int:
@@ -191,10 +202,9 @@ class OutcomeLayers:
 
 
 def triggered_outcomes(result: BlockResult) -> tuple[str, ...]:
-    """Every outcome a verdict triggered. A 2.0.0 runtime reports only the primary one."""
-    if result.outcomes is not None:
-        return result.outcomes
-    return () if result.outcome is None else (result.outcome,)
+    """Every outcome a verdict triggered: those it lists and its primary one."""
+    primary = (result.outcome,) if result.outcome else ()
+    return tuple(dict.fromkeys((*(result.outcomes or ()), *primary)))
 
 
 def dispatch_order(rules: Rules, result: BlockResult) -> tuple[str, ...]:

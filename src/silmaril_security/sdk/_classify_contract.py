@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +19,18 @@ _MODEL_LABELS = ("BENIGN", "MALICIOUS")
 def is_fallback_status(status: int) -> bool:
     """Return whether a v2 response indicates that the legacy route is required."""
     return status in FALLBACK_STATUS_CODES
+
+
+def is_missing_route(status: int, body: str) -> bool:
+    if status in {404, 405}:
+        return True
+    if status != 403:
+        return False
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(answer, Mapping) and answer.get("message") == "Missing Authentication Token"
 
 
 @dataclass

@@ -20,14 +20,27 @@
 - Add `OutcomesCompatibilityError`, raised when custom outcomes were sent and
   the deployment did not evaluate or refused them, and
   `FirewallMiddlewareError`. A call with custom outcomes never falls back to
-  version 1 of the classify API.
+  version 1 of the classify API. Only HTTP 404, 405, or a 403 with API
+  Gateway's missing-route answer means the deployment lacks version 2; any
+  other 403 stays `SilmarilApiError`. A 422 refuses custom outcomes when its
+  `detail` starts with `outcome`, `outcomes` or `custom outcomes`, or a
+  validation error's `loc` names `outcomes`.
+- A call without a hook raises `ValueError` while a custom outcome is limited
+  to hooks, as does a `classify_batch()` item without one. A rule without a
+  prompt that is limited to hooks is not applied on such a call.
 - `flush()` can now raise: it raises the `OutcomesCompatibilityError` of a
-  background check whose custom outcomes the deployment did not evaluate. It
-  also waits for the outcome handlers of queued checks, which run on up to
-  2,048 threads; when all are busy, a further check's handlers fail with
-  `FirewallMiddlewareError` instead of waiting.
+  background check whose custom outcomes the deployment did not evaluate, to
+  every flush waiting when the check failed. It also waits for the outcome
+  handlers of queued checks, which run on up to 2,048 threads, including
+  checks a handler starts; when all are busy, a further check's handlers fail
+  with `FirewallMiddlewareError` instead of waiting. With the async Deep Agents
+  hooks on a synchronous client it also waits for handlers on the event loop,
+  so calling it on that loop raises `RuntimeError`; use `asyncio.to_thread()`.
+  A run that fails cancels the handlers it has not joined; its queued
+  classifications still finish and report to `on_classify`.
 - `protect_langchain_runnable()` replies with a handler's result from
-  `invoke()`, streams and `batch()`. A reply to a step nested inside a protected
+  `invoke()`, streams and `batch()`; a chat model replies with a message, or an
+  `AIMessageChunk` when streamed. A reply to a step nested inside a protected
   runnable that is neither a chat model nor a tool is the block it stands for.
 - A verdict remembered for a conversation is keyed by the outcome rules its
   check was enforced under.

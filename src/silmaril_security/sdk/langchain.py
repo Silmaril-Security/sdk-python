@@ -31,6 +31,7 @@ from silmaril_security.sdk._pending import (
 )
 from silmaril_security.sdk._rules import (
     CONTINUED,
+    merge_outcomes,
     run_handlers,
     run_handlers_async,
     sent_outcomes,
@@ -84,7 +85,11 @@ try:
     from langchain_core.runnables.fallbacks import RunnableWithFallbacks
     from langchain_core.tools import BaseTool
 
-    from silmaril_security.sdk._langchain_runnable import PreservingRunnable, register_handler
+    from silmaril_security.sdk._langchain_runnable import (
+        PreservingRunnable,
+        register_handler,
+        reply_text,
+    )
 except ImportError as exc:  # pragma: no cover - exercised by packaging consumers
     raise ImportError(
         "LangChain support requires the langchain extra: "
@@ -197,7 +202,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         self._deferred = Deferred()
         self.firewall = firewall
         self.outcomes = snapshot_outcomes(outcomes)
-        firewall._rules(None, self.outcomes)
+        merge_outcomes(firewall._outcomes, self.outcomes)
         self._replies = False
         self._replies_from_any_run = False
         self._enabled_hooks = resolve_hooks(hooks)
@@ -641,7 +646,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
             await decide(await classified())
         elif hook_label in _DEFERRED_LABELS:
             submitted = self._pending.submit(classified, conversation)
-            verdict = self._pending.track(queued(submitted), submitted)
+            verdict = self._pending.track(queued(asyncio.shield(submitted)), submitted)
             verdict.add_done_callback(_retrieve)
             self._deferred.add(self._thread_runs.root(run_id), verdict)
         else:
@@ -904,8 +909,9 @@ def _answering(runnable: Any) -> Any:
 def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_call: Any = None) -> Any:
     """A handler's reply as the runnable's result.
 
-    Text becomes a message for a chat model, and the tool's message for a tool
-    called with a tool call; anything else is returned as given.
+    A chat model answers with a message, streamed as a chunk, and anything but
+    a message as its text. A tool called with a tool call answers with its
+    message. Anything else is returned as given.
     """
     if tool_call is not None:
         content = reply.content
@@ -922,9 +928,16 @@ def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_
             tool_call_id=tool_call["id"],
             name=tool_call.get("name"),
         )
-    if not chat_model or not isinstance(reply.content, str):
-        return reply.content
-    return (AIMessageChunk if chunk else AIMessage)(content=reply.content)
+    content = reply.content
+    if not chat_model:
+        return content
+    if not chunk:
+        return content if isinstance(content, BaseMessage) else AIMessage(content=reply_text(content))
+    if isinstance(content, AIMessageChunk):
+        return content
+    if isinstance(content, AIMessage):
+        return AIMessageChunk(**content.model_dump(exclude={"type"}))
+    return AIMessageChunk(content=content.content if isinstance(content, BaseMessage) else reply_text(content))
 
 
 class _Gathered:

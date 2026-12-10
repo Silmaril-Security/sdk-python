@@ -72,41 +72,49 @@ def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
         LOG.warning("background classification failed", exc_info=done.exception())
 
 
-class _Unevaluated:
-    """Remembers that a background check's custom outcomes were not evaluated.
+class _Waiter:
+    error: OutcomesCompatibilityError | None = None
 
-    Nothing joins a background check, so a flush raises it: every flush waiting
-    when it is read sees it, and the next flush starts clean.
+
+class _Unevaluated:
+    """Gives a background check's unevaluated outcomes to every flush waiting when it happened.
+
+    Nothing joins a background check, so only a flush can raise it; a flush that
+    starts afterwards does not.
     """
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._error: OutcomesCompatibilityError | None = None
-        self._waiting = 0
+        self._waiters: set[_Waiter] = set()
 
     def report(self, done: Future[Any] | asyncio.Future[Any]) -> None:
         _report(done)
-        if not done.cancelled() and isinstance(done.exception(), OutcomesCompatibilityError):
+        error = None if done.cancelled() else done.exception()
+        if isinstance(error, OutcomesCompatibilityError):
             with self._lock:
-                self._error = self._error or done.exception()
+                for waiter in self._waiters:
+                    waiter.error = waiter.error or error
 
     @contextmanager
     def flushing(self) -> Iterator[None]:
-        """Raise the error once the flush inside completes; one that does not leaves it for the next."""
+        """Raise the error once the flush inside completes; one that does not discards it."""
+        waiter = _Waiter()
         with self._lock:
-            self._waiting += 1
-        completed = False
+            self._waiters.add(waiter)
         try:
             yield
-            completed = True
         finally:
             with self._lock:
-                error = self._error
-                self._waiting -= 1
-                if completed and not self._waiting:
-                    self._error = None
-        if error is not None:
-            raise error
+                self._waiters.discard(waiter)
+        if waiter.error is not None:
+            raise waiter.error
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 def _retrieve(done: asyncio.Future[Any]) -> None:
@@ -167,6 +175,7 @@ class PendingVerdicts:
         self._depths = _Depths(max_concurrent, max_queued)
         self._tails: dict[str, Future[None]] = {}
         self._outstanding: set[Future[None]] = set()
+        self._loops: dict[Future[Any], asyncio.AbstractEventLoop] = {}
         self.unevaluated = _Unevaluated()
 
     def submit(
@@ -239,12 +248,11 @@ class PendingVerdicts:
                 self._worker.active = active
 
         def start(done: Future[_Verdict]) -> None:
+            if decided.cancelled():
+                return
             try:
                 if not done.cancelled() and done.exception() is None and handled(done.result()):
-                    if nested:
-                        Thread(target=run, args=(done,), name="silmaril-outcome-nested").start()
-                    else:
-                        self._on_pool(run, done)
+                    self._on_pool(run, done, nested)
                     return
             except BaseException as error:
                 if decided.set_running_or_notify_cancel():
@@ -253,10 +261,9 @@ class PendingVerdicts:
             run(done)
 
         classified.add_done_callback(start)
-        decided.add_done_callback(lambda done: done.cancelled() and classified.cancel())
         return decided
 
-    def _on_pool(self, run: Callable[[Future[Any]], None], done: Future[Any]) -> None:
+    def _on_pool(self, run: Callable[[Future[Any]], None], done: Future[Any], nested: bool) -> None:
         if not self._capacity.acquire(blocking=False):
             raise FirewallMiddlewareError(
                 f"{MAX_OUTCOME_THREADS} outcome handlers are already running; this check's handlers cannot start"
@@ -269,14 +276,26 @@ class PendingVerdicts:
                 self._capacity.release()
 
         try:
-            self._deciders.submit(released)
+            if nested:
+                Thread(target=released, name="silmaril-outcome-nested").start()
+            else:
+                self._deciders.submit(released)
         except BaseException:
             self._capacity.release()
             raise
 
+    def hold(self, decision: asyncio.Future[Any]) -> None:
+        held: Future[None] = Future()
+        with self._lock:
+            self._outstanding.add(held)
+            self._loops[held] = decision.get_loop()
+        held.add_done_callback(self._forget)
+        decision.add_done_callback(lambda _done: held.set_result(None))
+
     def _forget(self, done: Future[Any]) -> None:
         with self._lock:
             self._outstanding.discard(done)
+            self._loops.pop(done, None)
 
     def _run(
         self,
@@ -311,9 +330,12 @@ class PendingVerdicts:
             raise RuntimeError("flush() cannot run inside a queued classification callback")
         while True:
             with self._lock:
-                outstanding = set(self._outstanding)
+                loops = {held: self._loops[held] for held in self._outstanding if held in self._loops}
+                outstanding = {held for held in self._outstanding if held not in loops or not loops[held].is_closed()}
             if not outstanding:
                 return
+            if _running_loop() in loops.values():
+                raise RuntimeError("flush() would block the event loop its checks run on; call it with asyncio.to_thread()")
             wait(outstanding)
 
 

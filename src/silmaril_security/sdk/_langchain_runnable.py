@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import AsyncIterator, Iterator
 from contextvars import ContextVar
 from typing import Any, TypeVar
 
+from langchain_core.messages import BaseMessage
 from langchain_core.runnables import Runnable, RunnableConfig
+
+from silmaril_security.sdk._utils import extract_content_text
 
 _Input = TypeVar("_Input")
 _Output = TypeVar("_Output")
 _HANDLERS: ContextVar[list[Any] | None] = ContextVar("silmaril_runnable_handlers", default=None)
+
+
+def reply_text(reply: Any) -> str:
+    """A reply as text where another message type is needed: a message's own text, anything else as JSON."""
+    if isinstance(reply, BaseMessage):
+        return extract_content_text(reply.content)
+    return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False, default=str)
 
 
 def register_handler(handler: Any) -> None:

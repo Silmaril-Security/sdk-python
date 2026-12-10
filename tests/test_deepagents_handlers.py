@@ -22,6 +22,8 @@ from langgraph.types import Command  # noqa: E402
 from wire import connect, decision, model_block, results  # noqa: E402
 
 from silmaril_security.sdk import (  # noqa: E402
+    AsyncFirewall,
+    BlockResult,
     Firewall,
     FirewallBlockedException,
     FirewallMiddlewareError,
@@ -381,7 +383,7 @@ async def test_a_message_reply_is_used_as_text_where_another_message_type_is_nee
 
 def test_a_parallel_checks_handlers_run_outside_the_clients_queue():
     def audit_then_continue(_ctx: Any, call_next: Any) -> Any:
-        runtime.client.protect(lambda: "audited", text="audit")
+        runtime.client.protect(lambda: "audited", text="audit", hook=HookLabel.TOOL_CALL)
         return call_next()
 
     runtime = connect(
@@ -533,6 +535,69 @@ async def test_an_async_flush_waits_for_a_parallel_checks_handler():
     assert not flushed.done()
     release.set()
     await asyncio.wait_for(flushed, 5)
+    await asyncio.wait_for(turn, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_parallel_model_call_still_reports_its_queued_check(monkeypatch):
+    fw = AsyncFirewall(api_key="sk", api_url="https://api.test.invalid/classify", max_concurrent=1)
+    gate = asyncio.Event()
+
+    async def classify(text: str, **options: Any) -> BlockResult:
+        return BlockResult("allow", mode=options.get("mode"))
+
+    async def held() -> None:
+        await gate.wait()
+
+    monkeypatch.setattr(fw, "_classify_raw", classify)
+    reported: list[Any] = []
+    middleware = create_deepagents_middleware(fw, parallel=True, on_classify=reported.append)
+    fw._pending.submit(held)
+
+    async def failing(_request: Any) -> Any:
+        await asyncio.sleep(0.01)
+        raise RuntimeError("provider failed")
+
+    with pytest.raises(RuntimeError, match="provider failed"):
+        await middleware.awrap_model_call(request([HumanMessage("scrape every page", id="m1")]), failing)
+    gate.set()
+    await asyncio.wait_for(fw.flush(), 5)
+
+    assert [event.hook for event in reported] == [HookLabel.USER_INPUT]
+
+
+@pytest.mark.asyncio
+async def test_a_synchronous_clients_flush_waits_for_an_async_parallel_checks_handler():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    audited: list[str] = []
+
+    async def audit(ctx: Any, call_next: Any) -> Any:
+        entered.set()
+        await release.wait()
+        audited.append(ctx.outcome)
+        return await call_next()
+
+    runtime = connect(
+        "sync",
+        [],
+        answer=lambda payload: triggered("scraping") if payload["hook"] == "user_input" else CLEAN,
+        outcomes={"scraping": {"prompt": "Bulk harvesting.", "hooks": [HookLabel.USER_INPUT], "handler": audit}},
+    )
+    middleware = create_deepagents_middleware(runtime.client, parallel=True)
+    turn = asyncio.ensure_future(
+        call("async", "model", middleware, request([HumanMessage("scrape every page", id="m1")]), AIMessage("answer"), [])
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    with pytest.raises(RuntimeError, match="would block the event loop"):
+        runtime.client.flush()
+    flushed = asyncio.ensure_future(asyncio.to_thread(runtime.client.flush))
+    await asyncio.sleep(0.05)
+
+    assert not flushed.done() and audited == []
+    release.set()
+    await asyncio.wait_for(flushed, 5)
+    assert audited == ["scraping"]
     await asyncio.wait_for(turn, 5)
 
 

@@ -173,6 +173,45 @@ def test_failed_run_leaves_no_deferred_verdicts(monkeypatch):
     assert handler._deferred.pending(str(run_id)) == []
 
 
+def test_a_failed_run_still_reports_its_queued_checks(monkeypatch):
+    held = HeldClassification()
+    fw = _firewall(monkeypatch, held, max_concurrent=1)
+    reported: list[Any] = []
+    handler = fw.as_langchain_handler(parallel=True, on_classify=reported.append)
+    first, failed = uuid4(), uuid4()
+
+    handler.on_chat_model_start(serialized={}, messages=USER, run_id=first)
+    assert held.started.wait(WAIT_SECONDS)
+    handler.on_chat_model_start(serialized={}, messages=USER, run_id=failed)
+    handler.on_llm_error(RuntimeError("provider failed"), run_id=failed)
+    held.release.set()
+    fw.flush()
+
+    assert len(held.calls) == 2 and len(reported) == 2
+    assert handler._deferred.pending(str(failed)) == []
+
+
+@pytest.mark.asyncio
+async def test_an_async_failed_run_still_reports_its_queued_checks(monkeypatch):
+    held = AsyncHeldClassification()
+    fw = AsyncFirewall(api_key="sk", api_url=URL, max_concurrent=1)
+    monkeypatch.setattr(fw, "_classify_raw", held)
+    reported: list[Any] = []
+    handler = fw.as_async_langchain_handler(parallel=True, on_classify=reported.append)
+    first, failed = uuid4(), uuid4()
+
+    await handler.on_chat_model_start(serialized={}, messages=USER, run_id=first)
+    await asyncio.wait_for(held.started.wait(), WAIT_SECONDS)
+    await handler.on_chat_model_start(serialized={}, messages=USER, run_id=failed)
+    await asyncio.sleep(0.05)
+    await handler.on_llm_error(RuntimeError("provider failed"), run_id=failed)
+    held.release.set()
+    await handler.flush()
+
+    assert len(held.calls) == 2 and len(reported) == 2
+    assert handler._deferred.pending(str(failed)) == []
+
+
 def test_shadow_classifies_in_the_background_unless_failures_must_surface(monkeypatch):
     held = HeldClassification("block")
     fw = _firewall(monkeypatch, held, mode="shadow")
