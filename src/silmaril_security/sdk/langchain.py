@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 from collections.abc import (
     AsyncIterator,
@@ -24,10 +25,18 @@ from uuid import UUID, uuid4
 from silmaril_security.sdk._pending import (
     AsyncPendingVerdicts,
     Deferred,
+    _retrieve,
     conversation_id,
     release_slot,
+    then,
 )
-from silmaril_security.sdk._rules import Rules, run_handlers, run_handlers_async, wire_outcomes
+from silmaril_security.sdk._rules import (
+    Rules,
+    run_handlers,
+    run_handlers_async,
+    snapshot_outcomes,
+    wire_outcomes,
+)
 from silmaril_security.sdk._thread_identity import (
     ThreadRuns,
     reject_conversation_options,
@@ -67,8 +76,11 @@ from silmaril_security.sdk.types import (
 
 try:
     from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
+    from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_core.runnables import Runnable, RunnableBinding, RunnableConfig
     from langchain_core.runnables.base import RunnableBindingBase
+    from langchain_core.runnables.fallbacks import RunnableWithFallbacks
+    from langchain_core.tools import BaseTool
 
     from silmaril_security.sdk._langchain_runnable import PreservingRunnable, register_handler
 except ImportError as exc:  # pragma: no cover - exercised by packaging consumers
@@ -100,6 +112,12 @@ class _OutcomeReply(FirewallBlockedException):
         )
         self.content = content
 
+    def __str__(self) -> str:
+        return f"an outcome handler replied for {self.result.outcome if self.result else 'an outcome'}"
+
+    def __repr__(self) -> str:
+        return f"_OutcomeReply({str(self)!r})"
+
 
 _CONTINUED = object()
 
@@ -115,6 +133,7 @@ def _outcome_context(
     blocked: Callable[[], FirewallBlockedException],
     text: str,
     metadata: ClassificationMetadata,
+    tool_input: Any = None,
 ) -> OutcomeContext:
     """What an outcome handler sees. Only a protected runnable can return a reply."""
     block = blocked()
@@ -128,10 +147,20 @@ def _outcome_context(
         text=text,
         hook=block.hook,
         tool_name=block.tool_name,
+        tool_input=tool_input,
         metadata=metadata,
         _block=raise_block,
-        _respond=(lambda content: _OutcomeReply(blocked(), content)) if handler._replies else None,
+        _respond=lambda content: _reply_or_block(handler, blocked, content),
     )
+
+
+def _reply_or_block(
+    handler: SilmarilFirewallHandler, blocked: Callable[[], FirewallBlockedException], content: Any
+) -> _OutcomeReply:
+    """A protected runnable returns a reply; a bare callback handler cannot, so it blocks."""
+    if not handler._replies:
+        raise blocked()
+    return _OutcomeReply(blocked(), content)
 
 
 def _settle_handlers(
@@ -177,8 +206,8 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         self._thread_runs = ThreadRuns()
         self._deferred = Deferred()
         self.firewall = firewall
-        self.outcomes = outcomes
-        firewall._rules(None, outcomes)
+        self.outcomes = snapshot_outcomes(outcomes)
+        firewall._rules(None, self.outcomes)
         self._replies = False
         self._enabled_hooks = resolve_hooks(hooks)
         self.include_system = include_system
@@ -254,33 +283,33 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         hook_label: HookLabel,
         tool_name: str | None = None,
         key: VerdictKey | None = None,
+        tool_input: Any = None,
     ) -> None:
         metadata = self._thread_runs.metadata(run_id)
-        check = partial(self._enforce, text, run_id, hook_label, tool_name, metadata, key)
+        classified = partial(self._classified, text, hook_label, tool_name, metadata)
+        decide = partial(self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input)
         conversation = conversation_id(metadata)
         if self.background:
-            self.firewall._pending.submit(check, conversation, background=True)
+            self.firewall._pending.submit(lambda: decide(classified()), conversation, background=True)
         elif not self.parallel:
-            check()
+            decide(classified())
         elif hook_label in _DEFERRED_LABELS:
             self._deferred.add(
                 self._thread_runs.root(run_id),
-                self.firewall._pending.submit(check, conversation),
+                then(
+                    self.firewall._pending.submit(classified, conversation),
+                    decide,
+                    partial(self._handled, hook_label),
+                ),
             )
         else:
             self._settle(run_id)
-            self.firewall._pending.submit(check, conversation).result()
+            decide(self.firewall._pending.submit(classified, conversation).result())
 
-    def _enforce(
-        self,
-        text: str,
-        run_id: UUID | str,
-        hook_label: HookLabel,
-        tool_name: str | None,
-        metadata: ClassificationMetadata,
-        key: VerdictKey | None = None,
-    ) -> None:
-        rules = self.firewall._rules(hook_label, self.outcomes)
+    def _classified(
+        self, text: str, hook_label: HookLabel, tool_name: str | None, metadata: ClassificationMetadata,
+    ) -> BlockResult | None:
+        """The verdict for one text, or None when a failure is let through."""
         try:
             result = self.firewall._classify_raw(
                 text,
@@ -289,7 +318,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
                 metadata=metadata,
                 request_id=str(uuid4()),
                 mode=self.mode,
-                **_sent(rules),
+                **_sent(self.firewall._rules(hook_label, self.outcomes)),
             )
         except (ReviewCompatibilityError, OutcomesCompatibilityError):
             raise
@@ -300,10 +329,9 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
                 "Firewall classification failed, allowing prompt through",
                 exc_info=True,
             )
-            return
-
+            return None
         effective_mode = self.mode or result.mode or "block"
-        event = ClassifyEvent(
+        self._fire_on_classify(ClassifyEvent(
             hook=hook_label,
             tool_name=tool_name,
             text=text,
@@ -311,9 +339,31 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
             blocked=result.blocked,
             mode=effective_mode,
             shadow_mode=effective_mode == "shadow",
-        )
-        self._fire_on_classify(event)
-        if result.blocked and effective_mode == "block":
+        ))
+        return result
+
+    def _handled(self, hook_label: HookLabel, result: BlockResult | None) -> bool:
+        """Whether outcome handlers will run for this verdict."""
+        if result is None or not result.blocked or (self.mode or result.mode or "block") != "block":
+            return False
+        return any(rule.handler is not None for rule in self.firewall._rules(hook_label, self.outcomes).values())
+
+    def _decide(
+        self,
+        text: str,
+        run_id: UUID | str,
+        hook_label: HookLabel,
+        tool_name: str | None,
+        metadata: ClassificationMetadata,
+        key: VerdictKey | None,
+        result: BlockResult | None,
+        *,
+        tool_input: Any = None,
+    ) -> None:
+        """Enforce one reported verdict, running its outcome handlers outside the queue."""
+        if result is None:
+            return
+        if result.blocked and (self.mode or result.mode or "block") == "block":
             blocked = partial(
                 FirewallBlockedException,
                 prompt_text=text,
@@ -323,7 +373,9 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
                 run_id=run_id,
             )
             returned = run_handlers(
-                rules, _outcome_context(self, blocked, text, metadata), lambda: _CONTINUED
+                self.firewall._rules(hook_label, self.outcomes),
+                _outcome_context(self, blocked, text, metadata, tool_input),
+                lambda: _CONTINUED,
             )
             _settle_handlers(self, returned, blocked)
             return
@@ -393,6 +445,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
                 run_id,
                 FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_START],
                 tool_name=serialized.get("name") or kwargs.get("name"),
+                tool_input=inputs if (inputs := kwargs.get("inputs")) is not None else input_str,
             )
 
     @track_callback(start=True)
@@ -547,8 +600,16 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
 
         Parallel and background checks are queued; sequential checks are not.
         """
-        await self._pending.drain(asyncio.current_task())
-        self._pending.unevaluated.raise_once()
+        unevaluated = self._pending.unevaluated
+        unevaluated.enter()
+        completed = False
+        try:
+            await self._pending.drain(asyncio.current_task())
+            completed = True
+        finally:
+            error = unevaluated.leave(completed=completed)
+        if error is not None:
+            raise error
 
     async def _settle_root(self, run_id: UUID | str) -> None:
         if self._thread_runs.root(run_id) == str(run_id):
@@ -572,32 +633,37 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         hook_label: HookLabel,
         tool_name: str | None = None,
         key: VerdictKey | None = None,
+        tool_input: Any = None,
     ) -> None:
         metadata = self._thread_runs.metadata(run_id)
-        check = partial(self._enforce, text, run_id, hook_label, tool_name, metadata, key)
+        classified = partial(self._classified, text, hook_label, tool_name, metadata)
+        decide = partial(self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input)
         conversation = conversation_id(metadata)
+
+        async def queued(checked: Awaitable[BlockResult | None]) -> None:
+            await decide(await checked)
+
         if self._sync_handler.background:
+
+            async def check() -> None:
+                await decide(await classified())
+
             self._pending.submit(check, conversation, background=True)
         elif not self._sync_handler.parallel:
-            await check()
+            await decide(await classified())
         elif hook_label in _DEFERRED_LABELS:
-            self._deferred.add(
-                self._thread_runs.root(run_id), self._pending.submit(check, conversation)
-            )
+            verdict = asyncio.ensure_future(queued(self._pending.submit(classified, conversation)))
+            verdict.add_done_callback(_retrieve)
+            self._deferred.add(self._thread_runs.root(run_id), verdict)
         else:
             await self._settle(run_id)
-            await self._pending.submit(check, conversation)
+            await queued(self._pending.submit(classified, conversation))
 
-    async def _enforce(
-        self,
-        text: str,
-        run_id: UUID | str,
-        hook_label: HookLabel,
-        tool_name: str | None,
-        metadata: ClassificationMetadata,
-        key: VerdictKey | None = None,
-    ) -> None:
-        rules = self._sync_handler.firewall._rules(hook_label, self._sync_handler.outcomes)
+    async def _classified(
+        self, text: str, hook_label: HookLabel, tool_name: str | None, metadata: ClassificationMetadata,
+    ) -> BlockResult | None:
+        """The verdict for one text, or None when a failure is let through."""
+        handler = self._sync_handler
         try:
             result = await _async_classify_raw(
                 self._sync_handler.firewall,
@@ -606,22 +672,21 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
                 tool_name=tool_name,
                 metadata=metadata,
                 request_id=str(uuid4()),
-                mode=self._sync_handler.mode,
-                **_sent(rules),
+                mode=handler.mode,
+                **_sent(handler.firewall._rules(hook_label, handler.outcomes)),
             )
         except (ReviewCompatibilityError, OutcomesCompatibilityError):
             raise
         except Exception:
-            if not self._sync_handler.fail_open:
+            if not handler.fail_open:
                 raise
             self.logger.warning(
                 "Firewall classification failed, allowing prompt through",
                 exc_info=True,
             )
-            return
-
-        effective_mode = self._sync_handler.mode or result.mode or "block"
-        event = ClassifyEvent(
+            return None
+        effective_mode = handler.mode or result.mode or "block"
+        await self._fire_on_classify(ClassifyEvent(
             hook=hook_label,
             tool_name=tool_name,
             text=text,
@@ -629,9 +694,25 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
             blocked=result.blocked,
             mode=effective_mode,
             shadow_mode=effective_mode == "shadow",
-        )
-        await self._fire_on_classify(event)
-        if result.blocked and effective_mode == "block":
+        ))
+        return result
+
+    async def _decide(
+        self,
+        text: str,
+        run_id: UUID | str,
+        hook_label: HookLabel,
+        tool_name: str | None,
+        metadata: ClassificationMetadata,
+        key: VerdictKey | None,
+        result: BlockResult | None,
+        *,
+        tool_input: Any = None,
+    ) -> None:
+        """Enforce one reported verdict, running its outcome handlers outside the queue."""
+        if result is None:
+            return
+        if result.blocked and (self._sync_handler.mode or result.mode or "block") == "block":
             blocked = partial(
                 FirewallBlockedException,
                 prompt_text=text,
@@ -645,7 +726,9 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
                 return _CONTINUED
 
             returned = await run_handlers_async(
-                rules, _outcome_context(self._sync_handler, blocked, text, metadata), continued
+                self._sync_handler.firewall._rules(hook_label, self._sync_handler.outcomes),
+                _outcome_context(self._sync_handler, blocked, text, metadata, tool_input),
+                continued,
             )
             _settle_handlers(self._sync_handler, returned, blocked)
             return
@@ -712,6 +795,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
                 run_id,
                 FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_START],
                 tool_name=serialized.get("name") or kwargs.get("name"),
+                tool_input=inputs if (inputs := kwargs.get("inputs")) is not None else input_str,
             )
 
     @track_callback(start=True)
@@ -820,16 +904,34 @@ def _verdicts(handlers: Sequence[SilmarilFirewallHandler | AsyncSilmarilFirewall
     return [verdict for handler in handlers for verdict in handler._deferred.verdicts()]
 
 
-def _reply(reply: _OutcomeReply, *, chunk: bool = False) -> Any:
-    """A handler's reply as the runnable's result: a message for text, anything else as given."""
-    if not isinstance(reply.content, str):
+def _is_chat_model(runnable: Any) -> bool:
+    """Whether a runnable answers as a chat model, looking through bindings and fallbacks."""
+    while isinstance(runnable, RunnableWithFallbacks | RunnableBindingBase):
+        runnable = runnable.runnable if isinstance(runnable, RunnableWithFallbacks) else runnable.bound
+    return isinstance(runnable, BaseChatModel)
+
+
+def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_call: Any = None) -> Any:
+    """A handler's reply as the runnable's result.
+
+    Text becomes a message for a chat model, and the tool's message for a tool
+    called with a tool call; anything else is returned as given.
+    """
+    if tool_call is not None:
+        from langchain_core.messages import ToolMessage
+
+        if isinstance(reply.content, ToolMessage):
+            return reply.content.model_copy(update={"tool_call_id": tool_call["id"]})
+        content = reply.content if isinstance(reply.content, str) else json.dumps(reply.content, default=str)
+        return ToolMessage(content=content, tool_call_id=tool_call["id"], name=tool_call.get("name"))
+    if not chat_model or not isinstance(reply.content, str):
         return reply.content
     from langchain_core.messages import AIMessage, AIMessageChunk
 
     return (AIMessageChunk if chunk else AIMessage)(content=reply.content)
 
 
-def _released(chunks: Iterator[_Output], handlers: list[Any]) -> Iterator[_Output]:
+def _released(chunks: Iterator[_Output], handlers: list[Any], chat_model: bool) -> Iterator[_Output]:
     """Hold chunks until every check started beside them has passed, waiting once the buffer is full.
 
     A handler's reply is the only chunk when none was delivered. Chunks already
@@ -852,13 +954,15 @@ def _released(chunks: Iterator[_Output], handlers: list[Any]) -> Iterator[_Outpu
     except _OutcomeReply as reply:
         if delivered:
             raise
-        yield _reply(reply, chunk=True)
+        yield _reply(reply, chat_model=chat_model, chunk=True)
     finally:
         for handler in handlers:
             handler._thread_runs.clear()
 
 
-async def _areleased(chunks: AsyncIterator[_Output], handlers: list[Any]) -> AsyncIterator[_Output]:
+async def _areleased(
+    chunks: AsyncIterator[_Output], handlers: list[Any], chat_model: bool
+) -> AsyncIterator[_Output]:
     held: list[_Output] = []
     delivered = False
     try:
@@ -878,7 +982,7 @@ async def _areleased(chunks: AsyncIterator[_Output], handlers: list[Any]) -> Asy
     except _OutcomeReply as reply:
         if delivered:
             raise
-        yield _reply(reply, chunk=True)
+        yield _reply(reply, chat_model=chat_model, chunk=True)
     finally:
         try:
             close = getattr(chunks, "aclose", None)
@@ -915,6 +1019,11 @@ def protect_langchain_runnable(
     # handler so no thread identity is stored on the reusable binding.
     handler_type = AsyncSilmarilFirewallHandler if isinstance(firewall, AsyncFirewall) else SilmarilFirewallHandler
     handler_type(firewall, **handler_options)
+    chat_model = _is_chat_model(runnable)
+
+    def tool_call(value: Any) -> Any:
+        called = isinstance(runnable, BaseTool) and isinstance(value, dict) and value.get("type") == "tool_call"
+        return value if called and value.get("id") else None
 
     def make_callbacks(config):
         handler = handler_type(firewall, **handler_options)
@@ -955,7 +1064,7 @@ def protect_langchain_runnable(
             try:
                 return super().invoke(input, config, **kwargs)
             except _OutcomeReply as reply:
-                return _reply(reply)
+                return _reply(reply, chat_model=chat_model, tool_call=tool_call(input))
 
         async def ainvoke(
             self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any
@@ -963,7 +1072,7 @@ def protect_langchain_runnable(
             try:
                 return await super().ainvoke(input, config, **kwargs)
             except _OutcomeReply as reply:
-                return _reply(reply)
+                return _reply(reply, chat_model=chat_model, tool_call=tool_call(input))
 
         def _stream_binding(self, created_handlers):
             return RunnableBinding(
@@ -980,24 +1089,24 @@ def protect_langchain_runnable(
 
         def stream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> Iterator[_Output]:
             created: list[Any] = []
-            return _released(self._stream_binding(created).stream(input, config, **kwargs), created)
+            return _released(self._stream_binding(created).stream(input, config, **kwargs), created, chat_model)
 
         def transform(
             self, input: Iterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,
         ) -> Iterator[_Output]:
             created: list[Any] = []
-            return _released(self._stream_binding(created).transform(input, config, **kwargs), created)
+            return _released(self._stream_binding(created).transform(input, config, **kwargs), created, chat_model)
 
         def astream(
             self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any,
         ) -> AsyncIterator[_Output]:
             created: list[Any] = []
-            return _areleased(self._stream_binding(created).astream(input, config, **kwargs), created)
+            return _areleased(self._stream_binding(created).astream(input, config, **kwargs), created, chat_model)
 
         def atransform(
             self, input: AsyncIterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,
         ) -> AsyncIterator[_Output]:
             created: list[Any] = []
-            return _areleased(self._stream_binding(created).atransform(input, config, **kwargs), created)
+            return _areleased(self._stream_binding(created).atransform(input, config, **kwargs), created, chat_model)
 
     return PreservingRunnable(_ProtectedBinding(bound=runnable, config_factories=[native_callbacks]))

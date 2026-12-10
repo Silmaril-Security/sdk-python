@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from threading import Lock, local
+from threading import Lock, Thread, local
 from typing import Any, TypeVar
 
 from silmaril_security.sdk.exceptions import OutcomesCompatibilityError
@@ -59,6 +59,44 @@ def release_slot() -> None:
         release()
 
 
+def then(
+    classified: Future[_Verdict],
+    decide: Callable[[_Verdict], _Result],
+    handled: Callable[[_Verdict], bool],
+) -> Future[_Result]:
+    """A queued classification's decision, made once the verdict arrives.
+
+    A verdict whose outcome handlers will run is decided on its own thread,
+    because a handler may wait on a person or call the client again and must
+    not hold one of the queue's workers. Any other is decided where it arrives.
+    """
+    decided: Future[_Result] = Future()
+    context = copy_context()
+
+    def run(done: Future[_Verdict]) -> None:
+        if not decided.set_running_or_notify_cancel():
+            return
+        try:
+            decided.set_result(context.run(decide, done.result()))
+        except BaseException as error:
+            decided.set_exception(error)
+
+    def start(done: Future[_Verdict]) -> None:
+        try:
+            if not done.cancelled() and done.exception() is None and handled(done.result()):
+                Thread(target=run, args=(done,), daemon=True).start()
+                return
+        except BaseException as error:
+            if decided.set_running_or_notify_cancel():
+                decided.set_exception(error)
+            return
+        run(done)
+
+    classified.add_done_callback(start)
+    decided.add_done_callback(lambda done: done.cancelled() and classified.cancel())
+    return decided
+
+
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
     if not done.cancelled() and done.exception() is not None:
         LOG.warning("background classification failed", exc_info=done.exception())
@@ -67,12 +105,14 @@ def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
 class _Unevaluated:
     """Remembers that a background check's custom outcomes were not evaluated.
 
-    Nothing joins a background check, so the next flush raises this once.
+    Nothing joins a background check, so a flush raises it: every flush waiting
+    when it is read sees it, and the next flush starts clean.
     """
 
     def __init__(self) -> None:
         self._lock = Lock()
         self._error: OutcomesCompatibilityError | None = None
+        self._waiting = 0
 
     def report(self, done: Future[Any] | asyncio.Future[Any]) -> None:
         _report(done)
@@ -80,11 +120,18 @@ class _Unevaluated:
             with self._lock:
                 self._error = self._error or done.exception()
 
-    def raise_once(self) -> None:
+    def enter(self) -> None:
         with self._lock:
-            error, self._error = self._error, None
-        if error is not None:
-            raise error
+            self._waiting += 1
+
+    def leave(self, *, completed: bool) -> OutcomesCompatibilityError | None:
+        """The error to raise for a flush that completed; one that did not leaves it for the next."""
+        with self._lock:
+            error = self._error
+            self._waiting -= 1
+            if completed and not self._waiting:
+                self._error = None
+        return error if completed else None
 
 
 def _retrieve(done: asyncio.Future[Any]) -> None:

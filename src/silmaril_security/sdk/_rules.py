@@ -9,7 +9,7 @@ import hashlib
 import inspect
 import json
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
@@ -41,10 +41,31 @@ Rules = dict[str, Rule]
 """Rules by slug, in declaration order."""
 
 
+def snapshot_outcomes(outcomes: Outcomes | None) -> Outcomes | None:
+    """A copy of outcome rules that later changes to the caller's objects cannot reach."""
+    if outcomes is None or not isinstance(outcomes, Mapping):
+        return outcomes
+    return {
+        slug: {
+            **declared,
+            **(
+                {"hooks": type(declared["hooks"])(declared["hooks"])}
+                if isinstance(declared.get("hooks"), list | set)
+                else {}
+            ),
+        }
+        if isinstance(declared, Mapping)
+        else declared
+        for slug, declared in outcomes.items()
+    }
+
+
 def merge_outcomes(*layers: Outcomes | None) -> Rules:
     """Merge layers in order: a later layer adds rules and replaces a slug it repeats, in place."""
     rules: Rules = {}
     for layer in layers:
+        if layer is not None and not isinstance(layer, Mapping):
+            raise ValueError("Firewall: outcomes must be a mapping of slug to rule")
         for slug, declared in (layer or {}).items():
             rules[slug] = _valid_rule(slug, {"prompt": declared} if isinstance(declared, str) else declared)
     return rules
@@ -63,18 +84,25 @@ def _valid_rule(slug: Any, declared: Any) -> Rule:
         raise ValueError(f"Firewall: {slug!r} is not a usable custom outcome slug")
     elif not isinstance(prompt, str) or not prompt.strip():
         raise ValueError(f"Firewall: custom outcome {slug} needs a non-blank prompt")
+    elif not _well_formed(prompt):
+        raise ValueError(f"Firewall: custom outcome {slug} prompt is not valid Unicode text")
     if handler is not None and not callable(handler):
         raise ValueError(f"Firewall: the handler of outcome {slug} must be callable")
     return Rule(prompt=prompt, hooks=None if hooks is None else _valid_hooks(slug, hooks), handler=handler)
 
 
+def _well_formed(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _valid_hooks(slug: str, hooks: Any) -> frozenset[str]:
-    labels = (
-        [hook_value(hook) for hook in hooks if isinstance(hook, str)]
-        if isinstance(hooks, list | tuple | set | frozenset)
-        else []
-    )
-    if not labels or len(labels) != len(hooks) or not set(labels) <= _HOOK_LABELS:
+    given = list(hooks) if isinstance(hooks, Iterable) and not isinstance(hooks, str | bytes | Mapping) else []
+    labels = [hook_value(hook) for hook in given if isinstance(hook, str)]
+    if not labels or len(labels) != len(given) or not set(labels) <= _HOOK_LABELS:
         raise ValueError(
             f"Firewall: the hooks of outcome {slug} must be a non-empty list of hook labels"
         )
@@ -113,6 +141,19 @@ def triggered_outcomes(result: BlockResult) -> tuple[str, ...]:
     return () if result.outcome is None else (result.outcome,)
 
 
+def dispatch_order(rules: Rules, result: BlockResult) -> tuple[str, ...]:
+    """The order handlers run in: built-in security outcomes, then custom ones as declared.
+
+    The verdict only selects which outcomes triggered. An outcome no rule
+    declares runs last, where it blocks.
+    """
+    triggered = triggered_outcomes(result)
+    builtin = [slug for slug in SECURITY_OUTCOMES if slug in triggered]
+    declared = [slug for slug in rules if slug in triggered and slug not in SECURITY_OUTCOMES]
+    undeclared = [slug for slug in triggered if slug not in SECURITY_OUTCOMES and slug not in rules]
+    return (*builtin, *declared, *undeclared)
+
+
 def _ends_before_handlers(result: BlockResult, triggered: tuple[str, ...]) -> bool:
     governed = result.governance is not None and result.governance.action == "block"
     return governed or not triggered
@@ -123,7 +164,7 @@ def _enforced(result: BlockResult) -> bool:
 
 
 class _Continuation:
-    """One handler's ``call_next``: usable once, without overrides.
+    """One handler's ``call_next``: usable once, without overrides, while its handler runs.
 
     It keeps what continuing produced, so a handler that returns nothing after
     continuing gets that result, or that failure, rather than None.
@@ -133,6 +174,7 @@ class _Continuation:
         self._outcome = outcome
         self._proceed = proceed
         self.called = False
+        self.finished = False
         self.value: Any = None
         self.error: BaseException | None = None
 
@@ -142,6 +184,10 @@ class _Continuation:
         if self.called:
             raise FirewallMiddlewareError(
                 f"the {self._outcome} handler called call_next() more than once"
+            )
+        if self.finished:
+            raise FirewallMiddlewareError(
+                f"the {self._outcome} handler called call_next() after it returned"
             )
         self.called = True
         try:
@@ -170,12 +216,13 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
     """Enforce one Block-mode verdict with synchronous handlers.
 
     A governance block, or a block that names no outcome, ends the call.
-    Otherwise each triggered outcome's handler runs in order and the last
-    ``call_next()`` is ``proceed``.
+    Otherwise each triggered outcome's handler runs in dispatch order and the
+    last ``call_next()`` is ``proceed``. A handler that returns nothing without
+    calling ``call_next()`` leaves the block standing.
     """
     if not _enforced(event.result):
         return proceed()
-    triggered = triggered_outcomes(event.result)
+    triggered = dispatch_order(rules, event.result)
     if _ends_before_handlers(event.result, triggered):
         event.block()
 
@@ -184,7 +231,10 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
             return proceed()
         outcome = triggered[index]
         call_next = _Continuation(outcome, lambda: run(index + 1))
-        returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
+        try:
+            returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
+        finally:
+            call_next.finished = True
         continued = call_next.called and returned is call_next.value
         if inspect.isawaitable(returned) and not continued:
             if inspect.iscoroutine(returned):
@@ -192,7 +242,11 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
             raise FirewallMiddlewareError(
                 f"the {outcome} handler is asynchronous; use AsyncFirewall or its async adapters"
             )
-        return call_next.result() if returned is None and call_next.called else returned
+        if returned is not None:
+            return returned
+        if call_next.called:
+            return call_next.result()
+        event.block()
 
     return run(0)
 
@@ -204,13 +258,25 @@ def _started(continuation: Awaitable[Any]) -> asyncio.Task[Any]:
     return task
 
 
+async def _abandon(call_next: _Continuation) -> None:
+    """Stop a continuation its handler started and did not finish, and wait for it to end.
+
+    A handler that replaces the result or fails has decided the call, so the
+    outcomes after it and the protected call must not keep running.
+    """
+    started = call_next.value
+    if isinstance(started, asyncio.Task) and not started.done():
+        started.cancel()
+        await asyncio.gather(started, return_exceptions=True)
+
+
 async def run_handlers_async(
     rules: Rules, event: OutcomeContext, proceed: Callable[[], Awaitable[_Result]]
 ) -> _Result:
     """Enforce one Block-mode verdict with handlers that may be ``async def``."""
     if not _enforced(event.result):
         return await proceed()
-    triggered = triggered_outcomes(event.result)
+    triggered = dispatch_order(rules, event.result)
     if _ends_before_handlers(event.result, triggered):
         event.block()
 
@@ -219,11 +285,20 @@ async def run_handlers_async(
             return await proceed()
         outcome = triggered[index]
         call_next = _Continuation(outcome, lambda: _started(run(index + 1)))
-        returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
-        if inspect.isawaitable(returned):
-            returned = await returned
-        if returned is None and call_next.called:
+        try:
+            returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
+            if inspect.isawaitable(returned):
+                returned = await returned
+        except BaseException:
+            await _abandon(call_next)
+            raise
+        finally:
+            call_next.finished = True
+        if call_next.called and (returned is None or returned is call_next.value):
             return await call_next.value
+        if returned is None:
+            event.block()
+        await _abandon(call_next)
         return returned
 
     return await run(0)

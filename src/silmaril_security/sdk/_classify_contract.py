@@ -87,7 +87,8 @@ def _adapt_v1_result(item: Mapping[str, Any]) -> dict[str, Any]:
         isinstance(governance, Mapping) and governance.get("action") == "block"
     )
     model_blocks = blocks and label == "MALICIOUS"
-    outcome = item.get("primary_outcome") if model_blocks and item.get("outcome_scores") else None
+    primary = item.get("primary_outcome") if model_blocks and item.get("outcome_scores") else None
+    outcome = primary if isinstance(primary, str) else None
     return {
         "action": "block" if blocks else "allow",
         "source": "model" if model_blocks else "governance" if blocks else None,

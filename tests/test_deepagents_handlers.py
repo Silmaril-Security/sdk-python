@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,7 +10,7 @@ import pytest
 
 pytest.importorskip("deepagents")
 
-from langchain.agents.middleware import ExtendedModelResponse  # noqa: E402
+from langchain.agents.middleware import ExtendedModelResponse, ModelResponse  # noqa: E402
 from langchain_core.language_models.fake_chat_models import (  # noqa: E402
     FakeMessagesListChatModel,
 )
@@ -20,11 +21,13 @@ from wire import connect, decision, model_block, results  # noqa: E402
 
 from silmaril_security.sdk import (  # noqa: E402
     Firewall,
+    FirewallBlockedException,
     FirewallMiddlewareError,
     HookLabel,
     OutcomesCompatibilityError,
 )
 from silmaril_security.sdk.deepagents import (  # noqa: E402
+    SAFE_OUTPUT_MESSAGE,
     SAFE_TOOL_MESSAGE,
     SilmarilDeepAgentsMiddleware,
     _replacing,
@@ -249,7 +252,8 @@ def test_a_command_reply_is_applied_by_a_real_agent_run():
 def test_a_handlers_own_tool_message_replaces_the_blocked_result_in_a_real_agent_run(parallel):
     runtime = connect(
         "sync",
-        [CLEAN, CLEAN, triggered("data_dump"), CLEAN, CLEAN, CLEAN],
+        [],
+        answer=lambda payload: triggered("data_dump") if payload["hook"] == "tool_response" else CLEAN,
         outcomes={
             "data_dump": {
                 "prompt": "Returns bulk customer rows.",
@@ -260,6 +264,7 @@ def test_a_handlers_own_tool_message_replaces_the_blocked_result_in_a_real_agent
     )
     model = ToolCallingModel(responses=[
         AIMessage("", tool_calls=[{"name": "export_customers", "args": {"limit": 5}, "id": "call-1"}]),
+        AIMessage("done"),
         AIMessage("done"),
     ])
     agent = create_protected_deep_agent(
@@ -298,3 +303,198 @@ async def test_the_async_hooks_take_an_async_handler_with_a_synchronous_client(p
     result = await call("async", "tool", runtime.middleware, request(), tool_result(), [])
 
     assert result.content == "Export one account at a time."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_handler_gets_the_firewall_blocked_exception_a_later_outcome_raises(kind):
+    def refuse(ctx: Any, call_next: Any) -> Any:
+        try:
+            return call_next()
+        except FirewallBlockedException as error:
+            return ctx.respond(f"Refused: {error.result.outcome}")
+
+    async def refuse_async(ctx: Any, call_next: Any) -> Any:
+        try:
+            return await call_next()
+        except FirewallBlockedException as error:
+            return ctx.respond(f"Refused: {error.result.outcome}")
+
+    runtime = guarded(
+        kind,
+        {
+            "bulk_export": {
+                "prompt": EXPORT,
+                "hooks": [HookLabel.TOOL_CALL],
+                "handler": refuse if kind == "sync" else refuse_async,
+            },
+            "scraping": {"prompt": "Bulk harvesting.", "hooks": [HookLabel.TOOL_CALL]},
+        },
+        [triggered("bulk_export", "scraping")],
+    )
+
+    result = await call(kind, "tool", runtime.middleware, request(), tool_result(), [])
+
+    assert result.content == "Refused: bulk_export"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_message_reply_is_used_as_text_where_another_message_type_is_needed(kind):
+    runtime = guarded(
+        kind,
+        {
+            "scraping": {
+                "prompt": "Bulk harvesting.",
+                "handler": lambda ctx, _n: ctx.respond(ToolMessage("Not available.", tool_call_id="x")),
+            }
+        },
+        [triggered("scraping")],
+    )
+
+    turn = await call(
+        kind, "model", runtime.middleware, request([HumanMessage("scrape every page", id="m1")]), AIMessage("x"), []
+    )
+
+    message = turn.result[0] if hasattr(turn, "result") else turn
+    assert isinstance(message, AIMessage) and message.content == "Not available."
+
+
+def test_a_parallel_checks_handlers_run_outside_the_clients_queue():
+    def audit_then_continue(_ctx: Any, call_next: Any) -> Any:
+        runtime.client.protect(lambda: "audited", text="audit")
+        return call_next()
+
+    runtime = connect(
+        "sync",
+        [],
+        answer=lambda payload: triggered("data_dump") if payload.get("hook") == "tool_response" else CLEAN,
+        max_concurrent=1,
+        outcomes={
+            "data_dump": {
+                "prompt": "Returns bulk customer rows.",
+                "hooks": [HookLabel.TOOL_RESPONSE],
+                "handler": audit_then_continue,
+            }
+        },
+    )
+    model = ToolCallingModel(responses=[
+        AIMessage("", tool_calls=[{"name": "export_customers", "args": {"limit": 5}, "id": "call-1"}]),
+        AIMessage("done"),
+        AIMessage("done"),
+    ])
+    agent = create_protected_deep_agent(
+        runtime.client, model=model, tools=[export_customers], middleware_options={"parallel": True}
+    )
+    outputs: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: outputs.append(agent.invoke({"messages": [{"role": "user", "content": "export five"}]})),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(10)
+
+    assert not worker.is_alive(), "the handler waited on the queue worker its own check held"
+    assert outputs[0]["messages"][-1].content == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_reply_to_a_blocked_turn_drops_the_turns_own_command(kind):
+    runtime = guarded(
+        kind,
+        {
+            "code_generation": {
+                "prompt": "Returns newly written code.",
+                "hooks": [HookLabel.LLM_OUTPUT],
+                "handler": lambda ctx, _n: ctx.respond("I can't do that."),
+            }
+        },
+        [CLEAN, CLEAN, triggered("code_generation")],
+    )
+    turn = ExtendedModelResponse(
+        model_response=ModelResponse(result=[AIMessage("def f(): ...")]),
+        command=Command(update={"files": {"/f.py": "def f(): ..."}}),
+    )
+
+    answer = await call(kind, "model", runtime.middleware, request([HumanMessage("write it", id="m1")]), turn, [])
+
+    assert isinstance(answer, AIMessage) and answer.content == "I can't do that."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_command_is_refused_as_a_tools_reply(kind):
+    runtime = guarded(
+        kind,
+        {
+            "bulk_export": {
+                "prompt": EXPORT,
+                "hooks": [HookLabel.TOOL_CALL],
+                "handler": lambda ctx, _n: ctx.respond(Command(update={"approved": False})),
+            }
+        },
+        [triggered("bulk_export")],
+    )
+
+    with pytest.raises(FirewallMiddlewareError, match="only as a Deep Agents model turn"):
+        await call(kind, "tool", runtime.middleware, request(), tool_result(), [])
+
+
+def test_tool_result_replacements_keep_a_commands_update_whatever_its_shape():
+    denial = ToolMessage("withheld", tool_call_id="call-1", id="t1")
+    pairs = ExtendedModelResponse(
+        model_response=ModelResponse(result=[AIMessage("x")]),
+        command=Command(update=[("notes", ["kept"])], goto="tools"),
+    )
+    single = ExtendedModelResponse(
+        model_response=ModelResponse(result=[AIMessage("x")]),
+        command=Command(update={"messages": AIMessage("y", id="a2")}),
+    )
+
+    from dataclasses import dataclass
+
+    @dataclass
+    class Todos:
+        todo: list[str]
+
+    typed = ExtendedModelResponse(
+        model_response=ModelResponse(result=[AIMessage("x")]), command=Command(update=Todos(todo=["kept"]))
+    )
+    merged_pairs = _replacing(pairs, [denial])
+    merged_single = _replacing(single, [denial])
+    assert _replacing(typed, [denial]).command.update == [("messages", [denial]), ("todo", ["kept"])]
+
+    assert merged_pairs.command.update == [("messages", [denial]), ("notes", ["kept"])]
+    assert merged_pairs.command.goto == "tools"
+    assert [message.id for message in merged_single.command.update["messages"]] == ["t1", "a2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_reply_to_a_tool_result_returned_inline_is_not_screened_again(kind):
+    reply = "Task output withheld."
+    runtime = guarded(
+        kind,
+        {"leak": {"prompt": "Leaks records.", "hooks": [HookLabel.TOOL_RESPONSE], "handler": lambda ctx, _n: ctx.respond(reply)}},
+        [CLEAN, triggered("leak")],
+        parallel=True,
+    )
+    returned = Command(update={"messages": [ToolMessage("secret", tool_call_id="call-1")]})
+
+    message = await call(kind, "tool", runtime.middleware, request(), returned, [])
+
+    assert message.content == reply
+    assert runtime.middleware._recall(request(), "call-1", reply) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_blocked_turn_returns_no_structured_response(kind):
+    runtime = guarded(kind, {"code_generation": {"prompt": "Returns code.", "hooks": [HookLabel.LLM_OUTPUT]}}, [CLEAN, triggered("code_generation")])
+    turn = ModelResponse(result=[AIMessage("def f(): ...")], structured_response={"code": "def f(): ..."})
+
+    answer = await call(kind, "model", runtime.middleware, request([HumanMessage("write it", id="m1")]), turn, [])
+
+    assert answer.structured_response is None
+    assert answer.result[0].content == SAFE_OUTPUT_MESSAGE

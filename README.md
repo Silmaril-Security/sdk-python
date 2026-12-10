@@ -412,15 +412,35 @@ first and then custom outcomes in the order you declared them. A rule without a
 handler blocks. A handler chooses one of three things:
 
 - `return call_next()` continues to the next triggered outcome and finally to
-  the protected call. `call_next()` takes no arguments and can be called once;
-  anything else raises `FirewallMiddlewareError`.
-- Returning a value without calling `call_next()` replaces the result. In
-  `protect()` the value is returned in place of your operation's result, and a
-  result a handler replaced or changed is returned without the `output` check.
-  In an adapter, `ctx.respond(content)` builds the adapter's own reply.
+  the protected call. A handler that calls `call_next()` and returns nothing
+  also continues. `call_next()` takes no arguments and can be called once,
+  while its handler runs; anything else raises `FirewallMiddlewareError`.
+- Returning a value replaces the result. In `protect()` the value is returned
+  in place of your operation's result, and `ctx.respond(content)` returns
+  `content`. A value returned after `call_next()` gave the operation's result
+  still gets the `output` check; one returned without `call_next()` does not.
+  In an adapter, `ctx.respond(content)` builds the adapter's own reply, and a
+  returned value is taken as `ctx.respond()` would take it.
 - Raising, or calling `ctx.block()`, ends the call with that exception. A
   handler's exception reaches the caller unchanged and is never caught by
-  `fail_open`.
+  `fail_open`. Returning nothing without calling `call_next()` leaves the block
+  standing, so a handler that only logs or audits still blocks.
+
+In parallel mode an adapter queues only the classification and its
+`on_classify` report. Handlers run outside the client's queue, so a handler
+that waits on a person or calls the client again does not hold a slot other
+checks need; `flush()` does not wait for them, and the run they belong to
+joins them at its next boundary.
+
+In `AsyncFirewall.protect()`, a failure of the operation ends the call at once
+while the verdict is pending. Once the verdict has arrived, the failure reaches
+the handlers through `call_next()`, so a handler can catch it. The synchronous
+`protect()` runs the operation before any handler, so its failure always ends
+the call.
+
+`ctx.tool_input` is set by the adapters that see a tool call: the Deep Agents
+middleware and the LangChain handlers. `protect()` leaves it `None`; the
+operation's arguments are already in your scope there.
 
 `AsyncFirewall`, `AsyncSilmarilFirewallHandler` and the async Deep Agents hooks
 accept `async def` handlers, which `await call_next()`. The synchronous client
@@ -434,16 +454,18 @@ What a reply becomes:
 
 | Surface | Reply |
 | --- | --- |
-| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string, or the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
+| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model, otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
 | Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`. |
-| A LangChain handler passed as a callback | Not available. A callback cannot replace a result, so a handler that returns without `call_next()` blocks. |
+| A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 
 ### Deployments that do not evaluate custom outcomes
 
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK raises `OutcomesCompatibilityError`
-instead of treating the answer as a pass. Fail-open adapters propagate it, and
-`flush()` raises it once when the check ran in the background.
+instead of treating the answer as a pass. A deployment that serves only version
+1 of the classify API is never sent the outcomes. Fail-open adapters propagate
+the error, and when the check ran in the background `flush()` raises it for
+every caller waiting at that moment; the next flush starts clean.
 
 ## Backend Decisions
 
@@ -660,7 +682,7 @@ event for that conversation.
 - `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
 - `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them. Fail-open adapters propagate it.
-- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments or more than once, when a synchronous client is given an `async def` handler, or when `ctx.respond()` is called where no result can be replaced.
+- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when a synchronous client is given an `async def` handler; and when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state.
 
 `PromptBlockedException` and `BatchPromptBlockedException` remain deprecated
 exports in 0.7.0. At runtime they are the same objects as
@@ -686,7 +708,8 @@ multiple items does not connect them into a sequence.
 ## Batch Classification
 
 `classify_batch()` is deprecated and emits `DeprecationWarning`. Send one
-`classify()` per input instead; a batch cannot carry custom outcomes.
+`classify()` per input instead; a batch cannot carry custom outcomes, so on a
+client with custom outcomes it raises `OutcomesCompatibilityError`.
 
 The Firewall API accepts up to 100 independent texts per `classify_batch()`
 call. For larger inputs, split the texts and their per-item arguments across

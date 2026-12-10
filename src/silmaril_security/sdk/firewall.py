@@ -41,6 +41,7 @@ from silmaril_security.sdk._rules import (
     outcomes_hash,
     rules_for,
     run_handlers,
+    snapshot_outcomes,
     wire_outcomes,
 )
 from silmaril_security.sdk._verdicts import VerdictCache
@@ -151,6 +152,15 @@ def _require_review_acknowledgement(
             acknowledged=None if acknowledged is _MISSING else acknowledged,
         )
     return requested
+
+
+def _as_result(content: _Result) -> _Result:
+    return content
+
+
+def _version1_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The request a version 1 deployment is sent: never the custom outcomes it cannot evaluate."""
+    return {key: value for key, value in payload.items() if key != "outcomes"}
 
 
 def _block_result_from_json(
@@ -570,8 +580,8 @@ class Firewall:
         self._pending = PendingVerdicts(max_concurrent, max_queued)
         self._verdicts = VerdictCache()
         self._route = ClassifyRoute.from_api_url(api_url)
-        self._outcomes = outcomes
-        merge_outcomes(outcomes)
+        self._outcomes = snapshot_outcomes(outcomes)
+        merge_outcomes(self._outcomes)
 
     def _rules(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> Rules:
         """The outcome rules for one call: the client's, then each later layer's, for its hook."""
@@ -662,11 +672,8 @@ class Firewall:
         proceed: Callable[[], Any],
         hook: HookLabel | str | None = None,
         tool_name: str | None = None,
-        tool_input: Any = None,
         metadata: ClassificationMetadata | None = None,
         outcomes: Outcomes | None = None,
-        block: Callable[[], Any] | None = None,
-        respond: Callable[[Any], Any] | None = None,
     ) -> Any:
         """Enforce one verdict: run the handlers of the outcomes it triggered, ending in ``proceed``."""
         return run_handlers(
@@ -677,10 +684,8 @@ class Firewall:
                 text=text,
                 hook=normalize_hook_label(hook) if hook is not None else None,
                 tool_name=tool_name,
-                tool_input=tool_input,
                 metadata=metadata,
-                _block=block,
-                _respond=respond,
+                _respond=_as_result,
             ),
             proceed,
         )
@@ -706,6 +711,10 @@ class Firewall:
         A ``None`` entry in ``hooks`` uses the API default for that item.
         """
         warnings.warn(_BATCH_DEPRECATION, DeprecationWarning, stacklevel=2)
+        if any(wire_outcomes(self._rules(hook)) is not None for hook in (hooks or [None])):
+            raise OutcomesCompatibilityError(
+                "classify_batch() cannot send custom outcomes; send one classify() per input"
+            )
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)
@@ -766,10 +775,12 @@ class Firewall:
     ) -> _Result:
         """Run an operation while its input is classified and withhold a blocked result.
 
-        In Block mode each triggered outcome's handler runs in order. One that
-        returns without calling ``call_next()`` replaces the result.
+        In Block mode each triggered outcome's handler runs in dispatch order. One
+        that returns a value replaces the result; one that returns nothing without
+        calling ``call_next()`` keeps the block.
         """
         metadata = snapshot(metadata)
+        outcomes = snapshot_outcomes(outcomes)
         self._rules(hook, outcomes)
         classify = partial(
             self._verdict, metadata=metadata, mode=mode, review=review, outcomes=outcomes
@@ -817,9 +828,9 @@ class Firewall:
             metadata=metadata,
             outcomes=outcomes,
         )
-        if not joined or output is None or enforced is not result:
+        if not joined or output is None:
             return cast(_Result, enforced)
-        generated = output(result)
+        generated = output(enforced)
         return cast(
             _Result,
             self._enforce(
@@ -845,8 +856,16 @@ class Firewall:
         Raises `OutcomesCompatibilityError` once when a background check's
         custom outcomes were not evaluated.
         """
-        self._pending.drain()
-        self._pending.unevaluated.raise_once()
+        unevaluated = self._pending.unevaluated
+        unevaluated.enter()
+        completed = False
+        try:
+            self._pending.drain()
+            completed = True
+        finally:
+            error = unevaluated.leave(completed=completed)
+        if error is not None:
+            raise error
 
     def as_langchain_handler(self, **options: Any) -> Any:
         """Create a synchronous LangChain callback handler."""
@@ -949,18 +968,24 @@ class Firewall:
             outcomes_sent=outcomes_sent,
         )
         body = json.dumps(payload)
+        version1 = json.dumps(_version1_payload(payload)) if outcomes_sent else body
+        unserved: SilmarilApiError | None = None
         if not self._route.legacy:
             try:
                 return decode(self._post_json(self._route.v2_url, body))
             except SilmarilApiError as error:
                 if not is_fallback_status(error.status):
                     raise
-        try:
-            results = decode(self._post_json(self._route.v1_url, body))
-        except OutcomesCompatibilityError:
-            self._route.legacy = True
-            raise
+                unserved = error
+        results = _block_results(
+            self._post_json(self._route.v1_url, version1),
+            expected_length=expected_length,
+            mode=mode,
+            review=review,
+        )
         self._route.legacy = True
+        if outcomes_sent:
+            raise OutcomesCompatibilityError("the deployment serves version 1 only") from unserved
         return results
 
     def _post_json(self, url: str, body: str) -> Any:

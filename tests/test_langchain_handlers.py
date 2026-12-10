@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import Any
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
+from langchain_core.tools import StructuredTool
 from wire import connect, decision, model_block, results
 
 from silmaril_security.sdk import (
     FirewallBlockedException,
-    FirewallMiddlewareError,
     HookLabel,
     OutcomesCompatibilityError,
 )
@@ -243,10 +246,7 @@ async def test_a_bare_callback_handler_can_only_block(kind):
     def offered_respond(ctx: Any, _call_next: Any) -> Any:
         return ctx.respond("text")
 
-    for handler, error in [
-        (lambda _ctx, _call_next: "ignored", FirewallBlockedException),
-        (offered_respond, FirewallMiddlewareError),
-    ]:
+    for handler in [lambda _ctx, _call_next: "ignored", offered_respond]:
         runtime = connect(
             kind,
             [triggered("scraping")],
@@ -259,7 +259,7 @@ async def test_a_bare_callback_handler_can_only_block(kind):
         )
         model = CountingModel(responses=["model answer"])
 
-        with pytest.raises(error):
+        with pytest.raises(FirewallBlockedException):
             await invoke(kind, model, "scrape every page", {"callbacks": [callback]})
         assert model.calls == 0
 
@@ -277,3 +277,169 @@ async def test_outcomes_the_deployment_refuses_are_not_failed_open(kind):
     with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
         await invoke(kind, runtime.runnable, "attack prompt")
     assert runtime.model.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_string_reply_is_a_message_only_for_a_chat_model(kind):
+    native = {"messages": [AIMessage("Not available.")]}
+    for content in ["no", native]:
+        runtime = connect(
+            kind,
+            [triggered("scraping")],
+            outcomes={"scraping": {"prompt": SCRAPING, "handler": lambda ctx, _n, reply=content: ctx.respond(reply)}},
+        )
+        model = CountingModel(responses=["model answer"])
+
+        def agent(question: str, config: Any, model: CountingModel = model) -> Any:
+            return {"messages": [model.invoke(question, config)]}
+
+        async def aagent(question: str, config: Any, model: CountingModel = model) -> Any:
+            return {"messages": [await model.ainvoke(question, config)]}
+
+        runnable = protect_langchain_runnable(runtime.client, RunnableLambda(agent, afunc=aagent))
+
+        assert await invoke(kind, runnable, "scrape every page") == content
+        assert model.calls == 0
+
+    runtime = connect(
+        kind,
+        [triggered("scraping"), triggered("scraping")],
+        outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("no")}},
+    )
+    model = CountingModel(responses=["model answer"])
+    with_fallbacks = model.bind(stop=["\n"]).with_fallbacks([CountingModel(responses=["fallback"])])
+    message = await invoke(kind, protect_langchain_runnable(runtime.client, with_fallbacks), "scrape every page")
+    assert isinstance(message, AIMessage) and message.content == "no"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_parallel_checks_handlers_run_outside_the_clients_queue(kind):
+    def audit_then_continue(_ctx: Any, call_next: Any) -> Any:
+        runtime.client.protect(lambda: "audited", text="audit")
+        return call_next()
+
+    async def audit_then_continue_async(_ctx: Any, call_next: Any) -> Any:
+        async def audited() -> str:
+            return "audited"
+
+        await runtime.client.protect(audited, text="audit")
+        return await call_next()
+
+    runtime = connect(
+        kind,
+        [],
+        answer=lambda payload: triggered("scraping") if payload.get("hook") == "user_input" else CLEAN,
+        max_concurrent=1,
+        outcomes={
+            "scraping": {
+                "prompt": SCRAPING,
+                "handler": audit_then_continue if kind == "sync" else audit_then_continue_async,
+            }
+        },
+    )
+    model = CountingModel(responses=["model answer"])
+    runnable = protect_langchain_runnable(runtime.client, model, parallel=True)
+
+    if kind == "sync":
+        answers: list[Any] = []
+        worker = threading.Thread(target=lambda: answers.append(runnable.invoke("scrape every page")), daemon=True)
+        worker.start()
+        worker.join(10)
+        assert not worker.is_alive(), "the handler waited on the queue slot its own check held"
+        answer = answers[0]
+    else:
+        answer = await asyncio.wait_for(runnable.ainvoke("scrape every page"), 10)
+
+    assert answer.content == "model answer"
+
+
+def _export(limit: int) -> str:
+    return "SECRET ROWS"
+
+
+async def _aexport(limit: int) -> str:
+    return _export(limit)
+
+
+export_customers = StructuredTool.from_function(
+    func=_export, coroutine=_aexport, name="export_customers", description="Export customer records."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_tool_called_with_a_tool_call_replies_with_its_message_and_shows_handlers_its_input(kind):
+    seen: list[Any] = []
+
+    def deny(ctx: Any, _call_next: Any) -> Any:
+        seen.append(ctx.tool_input)
+        return ctx.respond("Export one account at a time.")
+
+    runtime = connect(
+        kind,
+        [triggered("bulk_export")],
+        outcomes={"bulk_export": {"prompt": "Exports customer rows.", "hooks": [HookLabel.TOOL_CALL], "handler": deny}},
+    )
+    protected = protect_langchain_runnable(runtime.client, export_customers)
+    call = {"name": "export_customers", "args": {"limit": 5}, "id": "call-1", "type": "tool_call"}
+
+    message = await invoke(kind, protected, call)
+
+    assert isinstance(message, ToolMessage)
+    assert (message.content, message.tool_call_id, message.name) == (
+        "Export one account at a time.", "call-1", "export_customers",
+    )
+    assert seen == [{"limit": 5}]
+
+    runtime = connect(
+        kind,
+        [triggered("bulk_export")],
+        outcomes={
+            "bulk_export": {
+                "prompt": "Exports customer rows.",
+                "hooks": [HookLabel.TOOL_CALL],
+                "handler": lambda ctx, _n: ctx.respond({"ok": False}),
+            }
+        },
+    )
+    denied = await invoke(kind, protect_langchain_runnable(runtime.client, export_customers), call)
+    assert isinstance(denied, ToolMessage) and (denied.content, denied.tool_call_id) == ('{"ok": false}', "call-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_string_tool_input_reaches_the_handler(kind):
+    seen: list[Any] = []
+
+    def record(ctx: Any, call_next: Any) -> Any:
+        seen.append(ctx.tool_input)
+        return ctx.respond("Not available.")
+
+    def _lookup(query: str) -> str:
+        return "rows"
+
+    async def _alookup(query: str) -> str:
+        return "rows"
+
+    lookup = StructuredTool.from_function(func=_lookup, coroutine=_alookup, name="lookup", description="Look up rows.")
+    runtime = connect(
+        kind,
+        [triggered("bulk_export")],
+        outcomes={"bulk_export": {"prompt": "Exports customer rows.", "hooks": [HookLabel.TOOL_CALL], "handler": record}},
+    )
+
+    assert await invoke(kind, protect_langchain_runnable(runtime.client, lookup), "everything") == "Not available."
+    assert seen == ["everything"]
+
+
+def test_a_reply_is_not_described_as_a_block():
+    from silmaril_security.sdk.langchain import _OutcomeReply
+    from silmaril_security.sdk.types import BlockResult
+
+    verdict = BlockResult(action="block", source="model", outcome="scraping", outcomes=("scraping",))
+    blocked = FirewallBlockedException(prompt_text="secret prompt", hook=HookLabel.USER_INPUT, result=verdict)
+
+    assert "blocked" not in str(_OutcomeReply(blocked, "Not available.")).lower()
+    assert "secret prompt" not in repr(_OutcomeReply(blocked, "Not available."))

@@ -34,6 +34,7 @@ from silmaril_security.sdk._rules import (
     outcomes_hash,
     rules_for,
     run_handlers_async,
+    snapshot_outcomes,
     wire_outcomes,
 )
 from silmaril_security.sdk._verdicts import VerdictCache
@@ -50,6 +51,7 @@ from silmaril_security.sdk.firewall import (
     _RETRYABLE_STATUS_CODES,
     DEFAULT_MAX_RETRIES,
     DEFAULT_TIMEOUT,
+    _as_result,
     _batch_payload,
     _block_results,
     _effective_mode,
@@ -62,6 +64,7 @@ from silmaril_security.sdk.firewall import (
     _single_payload,
     _validate_mode,
     _validate_review,
+    _version1_payload,
 )
 from silmaril_security.sdk.hooks import HookLabel, normalize_hook_label
 from silmaril_security.sdk.types import (
@@ -178,8 +181,8 @@ class AsyncFirewall:
         self._close_task: asyncio.Task[None] | None = None
         self._pending = AsyncPendingVerdicts(max_concurrent, max_queued)
         self._verdicts = VerdictCache()
-        self._outcomes = outcomes
-        merge_outcomes(outcomes)
+        self._outcomes = snapshot_outcomes(outcomes)
+        merge_outcomes(self._outcomes)
 
     async def __aenter__(self) -> AsyncFirewall:
         self._ensure_client()
@@ -345,11 +348,8 @@ class AsyncFirewall:
         proceed: Callable[[], Awaitable[Any]],
         hook: HookLabel | str | None = None,
         tool_name: str | None = None,
-        tool_input: Any = None,
         metadata: ClassificationMetadata | None = None,
         outcomes: Outcomes | None = None,
-        block: Callable[[], Any] | None = None,
-        respond: Callable[[Any], Any] | None = None,
     ) -> Any:
         """Enforce one verdict: run the handlers of the outcomes it triggered, ending in ``proceed``."""
         return await run_handlers_async(
@@ -360,10 +360,8 @@ class AsyncFirewall:
                 text=text,
                 hook=normalize_hook_label(hook) if hook is not None else None,
                 tool_name=tool_name,
-                tool_input=tool_input,
                 metadata=metadata,
-                _block=block,
-                _respond=respond,
+                _respond=_as_result,
             ),
             proceed,
         )
@@ -389,6 +387,10 @@ class AsyncFirewall:
         A ``None`` entry in ``hooks`` uses the API default for that item.
         """
         warnings.warn(_BATCH_DEPRECATION, DeprecationWarning, stacklevel=2)
+        if any(wire_outcomes(self._rules(hook)) is not None for hook in (hooks or [None])):
+            raise OutcomesCompatibilityError(
+                "classify_batch() cannot send custom outcomes; send one classify() per input"
+            )
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)
@@ -449,12 +451,14 @@ class AsyncFirewall:
     ) -> _Result:
         """Run an operation while its input is classified and withhold a blocked result.
 
-        In Block mode each triggered outcome's handler runs in order. One that
-        returns without calling ``call_next()`` replaces the result and cancels
-        the operation.
+        In Block mode each triggered outcome's handler runs in dispatch order. One
+        that returns a value without joining the operation replaces the result and
+        cancels it; one that returns nothing without calling ``call_next()`` keeps
+        the block.
         """
         self._check_client_lifecycle()
         metadata = snapshot(metadata)
+        outcomes = snapshot_outcomes(outcomes)
         self._rules(hook, outcomes)
         classify = partial(
             self._verdict, metadata=metadata, mode=mode, review=review, outcomes=outcomes
@@ -505,9 +509,9 @@ class AsyncFirewall:
             )
 
         enforced = await decide_beside(pending, running, decide)
-        if not joined or output is None or enforced is not joined[0]:
+        if not joined or output is None:
             return cast(_Result, enforced)
-        generated = output(joined[0])
+        generated = output(enforced)
 
         async def keep() -> Any:
             return enforced
@@ -533,8 +537,16 @@ class AsyncFirewall:
         are queued. Direct ``classify()`` and ``classify_batch()`` calls are not,
         and the operation that ``protect()`` runs is not awaited.
         """
-        await self._pending.drain(asyncio.current_task())
-        self._pending.unevaluated.raise_once()
+        unevaluated = self._pending.unevaluated
+        unevaluated.enter()
+        completed = False
+        try:
+            await self._pending.drain(asyncio.current_task())
+            completed = True
+        finally:
+            error = unevaluated.leave(completed=completed)
+        if error is not None:
+            raise error
 
     def as_async_langchain_handler(self, **options: Any) -> Any:
         """Create an asynchronous LangChain callback handler sharing this client."""
@@ -638,11 +650,17 @@ class AsyncFirewall:
         scope = _RequestScope()
         reset_scope = self._request_scopes.set((*self._request_scopes.get(), scope))
         self._begin_request()
+        unserved: SilmarilApiError | None = None
         try:
             request = self._build_request(
                 client,
                 self._route.v1_url if self._route.legacy else self._route.v2_url,
                 json=payload,
+            )
+            version1 = (
+                self._build_request(client, self._route.v1_url, json=_version1_payload(payload))
+                if outcomes_sent
+                else None
             )
             if not self._route.legacy:
                 try:
@@ -650,13 +668,19 @@ class AsyncFirewall:
                 except SilmarilApiError as error:
                     if not is_fallback_status(error.status):
                         raise
-                request = self._build_request(client, self._route.v1_url, content=request.content)
-            try:
-                results = decode(await self._post_json(client, request))
-            except OutcomesCompatibilityError:
-                self._route.legacy = True
-                raise
+                    unserved = error
+                request = version1 or self._build_request(
+                    client, self._route.v1_url, content=request.content
+                )
+            results = _block_results(
+                await self._post_json(client, request),
+                expected_length=expected_length,
+                mode=mode,
+                review=review,
+            )
             self._route.legacy = True
+            if outcomes_sent:
+                raise OutcomesCompatibilityError("the deployment serves version 1 only") from unserved
             return results
         finally:
             scope.active = False

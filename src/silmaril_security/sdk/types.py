@@ -96,7 +96,12 @@ class OutcomeContext:
         )
 
     def respond(self, content: Any) -> Any:
-        """Framework adapters only: a native reply or tool denial that replaces the result."""
+        """The reply that replaces the protected call's result.
+
+        An adapter's native reply or tool denial, or the content itself in
+        ``protect()``. A bare LangChain callback handler cannot reply, so there
+        it blocks.
+        """
         from silmaril_security.sdk.exceptions import FirewallMiddlewareError
 
         if self._respond is None:
