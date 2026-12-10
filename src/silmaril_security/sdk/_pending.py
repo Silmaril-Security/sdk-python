@@ -26,7 +26,7 @@ RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default
 QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
 SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
 _ASYNC_LINK: ContextVar[asyncio.Task[None] | None] = ContextVar("silmaril_async_link", default=None)
-_DECIDING: ContextVar[bool] = ContextVar("silmaril_deciding", default=False)
+_DECISIONS: ContextVar[tuple[Future[Any], ...]] = ContextVar("silmaril_decisions", default=())
 MAX_OUTCOME_THREADS = DEFAULT_MAX_CONCURRENT * DEFAULT_MAX_QUEUED
 
 _Verdict = TypeVar("_Verdict")
@@ -62,8 +62,8 @@ def release_slot() -> None:
         release()
 
 
-def _deciding(decide: Callable[[_Verdict], _Result], verdict: _Verdict) -> _Result:
-    _DECIDING.set(True)
+def _deciding(decided: Future[Any], decide: Callable[[_Verdict], _Result], verdict: _Verdict) -> _Result:
+    _DECISIONS.set((*_DECISIONS.get(), decided))
     return decide(verdict)
 
 
@@ -230,7 +230,7 @@ class PendingVerdicts:
         """
         decided: Future[_Result] = Future()
         context = copy_context()
-        nested = _DECIDING.get()
+        nested = bool(_DECISIONS.get())
         with self._lock:
             self._outstanding.add(decided)
         decided.add_done_callback(self._forget)
@@ -241,7 +241,7 @@ class PendingVerdicts:
             active = getattr(self._worker, "active", False)
             self._worker.active = True
             try:
-                decided.set_result(context.run(_deciding, decide, done.result()))
+                decided.set_result(context.run(_deciding, decided, decide, done.result()))
             except BaseException as error:
                 decided.set_exception(error)
             finally:
@@ -284,13 +284,20 @@ class PendingVerdicts:
             self._capacity.release()
             raise
 
-    def hold(self, decision: asyncio.Future[Any]) -> None:
+    def hold(self, decision: Awaitable[_Result]) -> asyncio.Task[_Result]:
         held: Future[None] = Future()
+
+        async def holding() -> _Result:
+            _DECISIONS.set((*_DECISIONS.get(), held))
+            return await decision
+
+        task = asyncio.ensure_future(holding())
         with self._lock:
             self._outstanding.add(held)
-            self._loops[held] = decision.get_loop()
+            self._loops[held] = task.get_loop()
         held.add_done_callback(self._forget)
-        decision.add_done_callback(lambda _done: held.set_result(None))
+        task.add_done_callback(lambda _done: held.set_result(None))
+        return task
 
     def _forget(self, done: Future[Any]) -> None:
         with self._lock:
@@ -325,13 +332,20 @@ class PendingVerdicts:
             link.set_result(None)
 
     def drain(self) -> None:
-        """Wait for every classification queued so far, foreground or background."""
+        """Wait for every classification queued so far, foreground or background.
+
+        A drain carrying an outcome handler's context, such as one the handler
+        runs through ``asyncio.to_thread``, skips the decisions that handler is
+        part of, because none of them can finish first.
+        """
         if getattr(self._worker, "active", False):
             raise RuntimeError("flush() cannot run inside a queued classification callback")
+        own = _DECISIONS.get()
         while True:
             with self._lock:
-                loops = {held: self._loops[held] for held in self._outstanding if held in self._loops}
-                outstanding = {held for held in self._outstanding if held not in loops or not loops[held].is_closed()}
+                waiting = self._outstanding.difference(own)
+                loops = {held: self._loops[held] for held in waiting if held in self._loops}
+                outstanding = {held for held in waiting if held not in loops or not loops[held].is_closed()}
             if not outstanding:
                 return
             if _running_loop() in loops.values():

@@ -567,6 +567,38 @@ async def test_a_failed_parallel_model_call_still_reports_its_queued_check(monke
 
 
 @pytest.mark.asyncio
+async def test_a_handler_that_flushes_on_a_thread_waits_for_other_work_but_not_for_itself():
+    entered = asyncio.Event()
+    flushed = asyncio.Event()
+    other = threading.Event()
+
+    async def flushing(_ctx: Any, call_next: Any) -> Any:
+        entered.set()
+        await asyncio.to_thread(runtime.client.flush)
+        flushed.set()
+        return await call_next()
+
+    runtime = connect(
+        "sync",
+        [],
+        answer=lambda payload: triggered("scraping") if payload["hook"] == "user_input" else CLEAN,
+        outcomes={"scraping": {"prompt": "Bulk harvesting.", "hooks": [HookLabel.USER_INPUT], "handler": flushing}},
+    )
+    middleware = create_deepagents_middleware(runtime.client, parallel=True)
+    runtime.client._pending.submit(lambda: other.wait(5))
+    turn = asyncio.ensure_future(
+        call("async", "model", middleware, request([HumanMessage("scrape every page", id="m1")]), AIMessage("answer"), [])
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    await asyncio.sleep(0.05)
+
+    assert not flushed.is_set()
+    other.set()
+    await asyncio.wait_for(flushed.wait(), 5)
+    assert (await asyncio.wait_for(turn, 5)).content == "answer"
+
+
+@pytest.mark.asyncio
 async def test_a_synchronous_clients_flush_waits_for_an_async_parallel_checks_handler():
     entered = asyncio.Event()
     release = asyncio.Event()

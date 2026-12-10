@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Any
 
@@ -1200,7 +1201,11 @@ def test_a_decision_held_on_a_closed_event_loop_does_not_hang_flush():
     pending = PendingVerdicts(1, 1)
     loop = asyncio.new_event_loop()
     stalled = loop.create_future()
-    pending.hold(stalled)
+
+    async def holding() -> None:
+        pending.hold(stalled)
+
+    loop.run_until_complete(holding())
     loop.close()
 
     drained = threading.Thread(target=pending.drain, daemon=True)
@@ -1357,6 +1362,51 @@ def test_a_check_handed_to_another_thread_fails_rather_than_waits_when_the_pool_
 
     with pytest.raises(FirewallMiddlewareError, match="already running"):
         decided.result(15)
+
+
+def test_a_flush_a_handler_hands_to_a_thread_waits_for_other_work_but_not_for_its_own_decision():
+    pending = PendingVerdicts(1, 1)
+    other = threading.Event()
+    pending.submit(lambda: other.wait(5))
+    waited: list[bool] = []
+
+    def decide(_verdict: str) -> str:
+        context = copy_context()
+        with ThreadPoolExecutor(1) as handoff:
+            flushed = handoff.submit(context.run, pending.drain)
+            time.sleep(0.05)
+            waited.append(not flushed.done())
+            other.set()
+            flushed.result(5)
+        return "decided"
+
+    classified: Future[str] = Future()
+    decided = pending.then(classified, decide, lambda _verdict: True)
+    classified.set_result("verdict")
+
+    assert decided.result(10) == "decided" and waited == [True]
+
+
+def test_a_flush_inside_a_nested_handler_skips_every_decision_it_is_part_of():
+    pending = PendingVerdicts(1, 1)
+    inner_classified: Future[str] = Future()
+
+    def inner(_verdict: str) -> str:
+        context = copy_context()
+        with ThreadPoolExecutor(1) as handoff:
+            handoff.submit(context.run, pending.drain).result(5)
+        return "inner"
+
+    def outer(_verdict: str) -> str:
+        decision = pending.then(inner_classified, inner, lambda _verdict: True)
+        inner_classified.set_result("verdict")
+        return decision.result(10)
+
+    outer_classified: Future[str] = Future()
+    decided = pending.then(outer_classified, outer, lambda _verdict: True)
+    outer_classified.set_result("verdict")
+
+    assert decided.result(15) == "inner"
 
 
 def test_a_handler_cannot_flush_the_queue_it_runs_on():
