@@ -458,7 +458,7 @@ What a reply becomes:
 
 | Surface | Reply |
 | --- | --- |
-| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`), the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its text, a LangGraph `Command` is returned as is), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
+| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`), the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
 | Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`. |
 | A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 
@@ -686,7 +686,7 @@ event for that conversation.
 - `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
 - `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them. Fail-open adapters propagate it.
-- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when a synchronous client is given an `async def` handler; and when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state.
+- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; and when a handler answers a protected tool's tool call with a `Command`.
 
 `PromptBlockedException` and `BatchPromptBlockedException` remain deprecated
 exports in 0.7.0. At runtime they are the same objects as
