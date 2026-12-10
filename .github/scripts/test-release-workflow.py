@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Exercise release decisions with local stubs for Git and the registries."""
 
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib import request
 
 import yaml
 
@@ -95,6 +101,37 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     "version": "1.2.3",
                     "tag": "v1.2.3",
                 })
+
+    def test_pypi_reconciliation_requires_both_available_distributions(self):
+        _, present, source = self.plan.partition("status=\"$(python - \"$version\" <<'PY'\n")
+        self.assertTrue(present)
+        script, terminator, _ = source.partition("\nPY\n")
+        self.assertTrue(terminator)
+        wheel = {"filename": "silmaril_security_sdk-1.2.3-py3-none-any.whl"}
+        sdist = {"filename": "silmaril_security_sdk-1.2.3.tar.gz"}
+        cases = [
+            ([wheel, sdist], None),
+            ([wheel], sdist),
+            ([sdist], wheel),
+            ([wheel, sdist | {"yanked": True}], sdist),
+            ([wheel | {"yanked": True}, sdist], wheel),
+        ]
+        for urls, missing in cases:
+            with self.subTest(urls=urls), redirect_stdout(StringIO()) as output:
+                response = BytesIO(json.dumps({"urls": urls}).encode())
+                response.status = 200
+                with (
+                    patch.object(sys, "argv", ["-", "1.2.3"]),
+                    patch.object(request, "urlopen", return_value=response),
+                ):
+                    if missing:
+                        with self.assertRaises(SystemExit) as failure:
+                            exec(script, {})
+                        self.assertIn(missing["filename"], str(failure.exception))
+                        self.assertEqual(output.getvalue(), "")
+                    else:
+                        exec(script, {})
+                        self.assertEqual(output.getvalue(), "200\n")
 
     def test_release_is_created_only_for_missing_metadata_and_an_existing_tag(self):
         for status, tag, exit_code, attempted, created in [

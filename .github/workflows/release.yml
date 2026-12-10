@@ -81,6 +81,7 @@ jobs:
           fi
 
           status="$(python - "$version" <<'PY'
+          import json
           import sys
           import urllib.error
           import urllib.request
@@ -89,6 +90,17 @@ jobs:
           url = f"https://pypi.org/pypi/silmaril-security-sdk/{version}/json"
           try:
               with urllib.request.urlopen(url, timeout=20) as response:
+                  files = json.load(response)["urls"]
+                  filenames = {entry["filename"] for entry in files if not entry.get("yanked")}
+                  expected = {
+                      f"silmaril_security_sdk-{version}-py3-none-any.whl",
+                      f"silmaril_security_sdk-{version}.tar.gz",
+                  }
+                  if missing := expected - filenames:
+                      sys.exit(
+                          f"::error::PyPI version {version} is missing expected distributions: "
+                          + ", ".join(sorted(missing))
+                      )
                   print(response.status)
           except urllib.error.HTTPError as exc:
               print(exc.code)
