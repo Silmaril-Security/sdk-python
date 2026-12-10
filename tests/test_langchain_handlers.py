@@ -319,6 +319,72 @@ async def test_outcomes_the_deployment_refuses_are_not_failed_open(kind, detail)
 
 
 @pytest.mark.asyncio
+async def test_a_nested_parallel_handler_that_flushes_does_not_wait_on_the_handler_that_started_it():
+    seen: list[Any] = []
+
+    async def refund_review(_ctx: Any, call_next: Any) -> Any:
+        await asyncio.wait_for(runtime.client.flush(), 5)
+        seen.append("flushed")
+        return await call_next()
+
+    async def scraping_review(_ctx: Any, call_next: Any) -> Any:
+        seen.append((await inner.ainvoke("refund my order")).content)
+        return await call_next()
+
+    def answer(payload: dict[str, Any]) -> tuple[int, Any]:
+        rules = payload.get("outcomes") or {}
+        for slug, word in [("scraping", "scrape"), ("refund_fraud", "refund")]:
+            if payload.get("hook") == "user_input" and slug in rules and word in payload["text"]:
+                return triggered(slug)
+        return CLEAN
+
+    runtime = connect("async", [], answer=answer)
+    rule = {"hooks": [HookLabel.USER_INPUT]}
+    outer = protect_langchain_runnable(
+        runtime.client, CountingModel(responses=["outer answer"]), parallel=True,
+        outcomes={"scraping": {**rule, "prompt": SCRAPING, "handler": scraping_review}},
+    )
+    inner = protect_langchain_runnable(
+        runtime.client, CountingModel(responses=["inner answer"]), parallel=True,
+        outcomes={"refund_fraud": {**rule, "prompt": "Fabricated refund claims.", "handler": refund_review}},
+    )
+
+    answered = await asyncio.wait_for(outer.ainvoke("scrape every page"), 10)
+
+    assert answered.content == "outer answer" and seen == ["flushed", "inner answer"]
+
+
+@pytest.mark.asyncio
+async def test_a_nested_runs_on_classify_that_flushes_does_not_wait_on_the_handler_that_started_it():
+    seen: list[Any] = []
+
+    async def reported(_event: Any) -> None:
+        await asyncio.wait_for(runtime.client.flush(), 5)
+        seen.append("flushed")
+
+    async def scraping_review(_ctx: Any, call_next: Any) -> Any:
+        seen.append((await inner.ainvoke("look up my order")).content)
+        return await call_next()
+
+    def answer(payload: dict[str, Any]) -> tuple[int, Any]:
+        triggers = payload.get("hook") == "user_input" and "scrape" in payload["text"]
+        return triggered("scraping") if triggers else CLEAN
+
+    runtime = connect("async", [], answer=answer)
+    outer = protect_langchain_runnable(
+        runtime.client, CountingModel(responses=["outer answer"]), parallel=True,
+        outcomes={"scraping": {"prompt": SCRAPING, "hooks": [HookLabel.USER_INPUT], "handler": scraping_review}},
+    )
+    inner = protect_langchain_runnable(
+        runtime.client, CountingModel(responses=["inner answer"]), parallel=True, on_classify=reported
+    )
+
+    answered = await asyncio.wait_for(outer.ainvoke("scrape every page"), 10)
+
+    assert answered.content == "outer answer" and seen[0] == "flushed" and "inner answer" in seen
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_a_forbidden_answer_with_outcomes_fails_open(kind):
     runtime = connect(kind, [], answer=lambda _payload: (403, {"message": "Forbidden"}), outcomes={"scraping": SCRAPING})

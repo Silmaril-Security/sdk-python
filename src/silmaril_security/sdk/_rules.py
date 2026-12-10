@@ -12,10 +12,12 @@ import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import count
 from threading import Lock
+from types import MethodType
 from typing import Any, TypeVar
-from weakref import WeakKeyDictionary
+from weakref import ref
 
 from silmaril_security.sdk.exceptions import FirewallMiddlewareError
 from silmaril_security.sdk.hooks import HookLabel, hook_value
@@ -24,10 +26,10 @@ from silmaril_security.sdk.types import BlockResult, OutcomeContext, OutcomeHand
 _SLUG = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _HOOK_LABELS = frozenset(label.value for label in HookLabel) - {HookLabel.UNKNOWN.value}
 _Result = TypeVar("_Result")
-_HANDLER_IDS: WeakKeyDictionary[Any, int] = WeakKeyDictionary()
+_HANDLER_IDS: dict[tuple[int, ...], tuple[tuple[ref[Any], ...], int]] = {}
 _HANDLER_COUNT = count()
 _HANDLER_LOCK = Lock()
-_HELD_HANDLERS: OrderedDict[int, tuple[Any, int]] = OrderedDict()
+_HELD_HANDLERS: OrderedDict[tuple[int, ...], tuple[tuple[Any, ...], int]] = OrderedDict()
 _MAX_HELD_HANDLERS = 1024
 
 
@@ -138,31 +140,32 @@ def wire_outcomes(rules: Rules) -> dict[str, str] | None:
 
 
 def _handler_id(handler: Any) -> int:
+    parts = (handler.__self__, handler.__func__) if isinstance(handler, MethodType) else (handler,)
+    key = tuple(map(id, parts))
     with _HANDLER_LOCK:
-        if not _weakly_keyable(handler):
-            return _held_handler_id(handler)
-        known = _HANDLER_IDS.get(handler)
-        if known is None:
-            known = _HANDLER_IDS[handler] = next(_HANDLER_COUNT)
-        return known
+        if not all(type(part).__weakrefoffset__ for part in parts):
+            return _held_handler_id(key, parts)
+        known = _HANDLER_IDS.get(key)
+        if known is None or any(alive() is not part for alive, part in zip(known[0], parts)):
+            refs = tuple(ref(part, partial(_forget, key)) for part in parts)
+            known = _HANDLER_IDS[key] = (refs, next(_HANDLER_COUNT))
+        return known[1]
 
 
-def _weakly_keyable(handler: Any) -> bool:
-    try:
-        hash(handler)
-    except TypeError:
-        return False
-    return bool(type(handler).__weakrefoffset__)
+def _forget(key: tuple[int, ...], dead: ref[Any]) -> None:
+    known = _HANDLER_IDS.get(key)
+    if known is not None and any(alive is dead for alive in known[0]):
+        del _HANDLER_IDS[key]
 
 
-def _held_handler_id(handler: Any) -> int:
-    held = _HELD_HANDLERS.get(id(handler))
+def _held_handler_id(key: tuple[int, ...], parts: tuple[Any, ...]) -> int:
+    held = _HELD_HANDLERS.get(key)
     if held is None:
-        held = _HELD_HANDLERS[id(handler)] = (handler, next(_HANDLER_COUNT))
+        held = _HELD_HANDLERS[key] = (parts, next(_HANDLER_COUNT))
         if len(_HELD_HANDLERS) > _MAX_HELD_HANDLERS:
             _HELD_HANDLERS.popitem(last=False)
     else:
-        _HELD_HANDLERS.move_to_end(id(handler))
+        _HELD_HANDLERS.move_to_end(key)
     return held[1]
 
 

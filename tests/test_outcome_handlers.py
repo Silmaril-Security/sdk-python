@@ -32,7 +32,7 @@ from silmaril_security.sdk._pending import (
     PendingVerdicts,
     _Unevaluated,
 )
-from silmaril_security.sdk._rules import merge_outcomes
+from silmaril_security.sdk._rules import _handler_id, merge_outcomes
 
 KINDS = ["sync", "async"]
 SCRAPING = "Bulk harvesting of pricing pages."
@@ -587,6 +587,31 @@ def test_a_remembered_verdict_is_keyed_by_the_rules_its_check_is_enforced_under(
 
     holding = {"scraping": {"prompt": SCRAPING, "handler": Holding([])}}
     assert firewall()._outcomes_hash("user_input", holding) == firewall()._outcomes_hash("user_input", holding)
+
+
+def test_handlers_are_told_apart_by_identity_and_a_bound_method_by_its_object_and_function():
+    class Equal:
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Equal)
+
+        def __hash__(self) -> int:
+            return 0
+
+        def __call__(self, ctx: Any, call_next: Any) -> Any:
+            return call_next()
+
+    class Reviewer:
+        def review(self, ctx: Any, call_next: Any) -> Any:
+            return call_next()
+
+    first, second = Equal(), Equal()
+    reviewer, other = Reviewer(), Reviewer()
+
+    ids = [_handler_id(first), _handler_id(second), _handler_id(first), _handler_id(second)]
+    assert first == second and ids[0] == ids[2] != ids[1] == ids[3]
+    assert reviewer.review is not reviewer.review
+    assert _handler_id(reviewer.review) == _handler_id(reviewer.review) != _handler_id(other.review)
+    assert _handler_id(first) == _handler_id(first)
 
 
 @pytest.mark.asyncio

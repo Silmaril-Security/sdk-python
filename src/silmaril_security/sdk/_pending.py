@@ -25,7 +25,7 @@ MAX_DEFERRED_SCOPES = 4096
 RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default=None)
 QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
 SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
-_ASYNC_LINK: ContextVar[asyncio.Task[None] | None] = ContextVar("silmaril_async_link", default=None)
+_ASYNC_LINKS: ContextVar[tuple[asyncio.Task[Any], ...]] = ContextVar("silmaril_async_links", default=())
 _DECISIONS: ContextVar[tuple[Future[Any], ...]] = ContextVar("silmaril_decisions", default=())
 MAX_OUTCOME_THREADS = DEFAULT_MAX_CONCURRENT * DEFAULT_MAX_QUEUED
 
@@ -370,8 +370,8 @@ class AsyncPendingVerdicts:
         self._outstanding: set[asyncio.Task[None]] = set()
         self._previous: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
         self._links: dict[asyncio.Future[Any], asyncio.Task[None]] = {}
-        self._closers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
-        self._flushers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
+        self._closers: dict[asyncio.Task[Any], tuple[asyncio.Task[Any], ...]] = {}
+        self._flushers: dict[asyncio.Task[Any], tuple[asyncio.Task[Any], ...]] = {}
         self._skips = asyncio.Event()
         self.unevaluated = _Unevaluated()
 
@@ -435,7 +435,7 @@ class AsyncPendingVerdicts:
             if verdict.done():
                 return
             SLOT.set(release)
-            _ASYNC_LINK.set(asyncio.current_task())
+            _ASYNC_LINKS.set((*_ASYNC_LINKS.get(), asyncio.current_task()))
             sending = asyncio.ensure_future(call())
             verdict.add_done_callback(lambda done: sending.cancel() if done.cancelled() else None)
             try:
@@ -456,7 +456,7 @@ class AsyncPendingVerdicts:
 
     def track(self, decision: Awaitable[_Result], after: asyncio.Future[Any]) -> asyncio.Task[_Result]:
         async def tracked() -> _Result:
-            _ASYNC_LINK.set(asyncio.current_task())
+            _ASYNC_LINKS.set((*_ASYNC_LINKS.get(), asyncio.current_task()))
             return await decision
 
         task = asyncio.ensure_future(tracked())
@@ -482,7 +482,7 @@ class AsyncPendingVerdicts:
         _retrieve(done)
 
     def _skippable(
-        self, link: asyncio.Task[None] | None, skipped: set[asyncio.Task[None]]
+        self, link: asyncio.Task[None] | None, skipped: set[asyncio.Task[Any]]
     ) -> bool:
         while link is not None:
             if link in skipped:
@@ -490,15 +490,16 @@ class AsyncPendingVerdicts:
             link = self._previous.get(link)
         return False
 
-    def _excluded(self, inside: bool, closing: bool) -> set[asyncio.Task[None]]:
+    def _excluded(self, inside: bool, closing: bool) -> set[asyncio.Task[Any]]:
         if closing:
-            return set(self._closers.values())
-        return {*self._closers.values(), *self._flushers.values()} if inside else set()
+            held = list(self._closers.values())
+        else:
+            held = [*self._closers.values(), *self._flushers.values()] if inside else []
+        return {link for links in held for link in links}
 
-    def _active_link(self) -> asyncio.Task[None] | None:
-        # Child tasks created by a classification callback inherit its link.
-        link = _ASYNC_LINK.get()
-        return link if link in self._outstanding else None
+    def _active_links(self) -> tuple[asyncio.Task[Any], ...]:
+        # Child tasks created by a classification callback inherit its links.
+        return tuple(link for link in _ASYNC_LINKS.get() if link in self._outstanding)
 
     def skip(self, caller: asyncio.Task[Any] | None) -> asyncio.Task[Any] | None:
         """Exclude from the closing drain the work held open by a caller awaiting the close.
@@ -508,10 +509,10 @@ class AsyncPendingVerdicts:
         queued behind it from finishing. Pass the result to ``unskip`` when the
         caller stops waiting.
         """
-        link = self._active_link()
-        if caller is None or link is None:
+        links = self._active_links()
+        if caller is None or not links:
             return None
-        self._closers[caller] = link
+        self._closers[caller] = links
         self._skips.set()
         return caller
 
@@ -528,15 +529,15 @@ class AsyncPendingVerdicts:
         outside waits for all of them; the closing drain skips only callers
         that are awaiting the close.
         """
-        own = self._active_link() if caller is not None else None
-        if caller is not None and own is not None:
+        own = self._active_links() if caller is not None else ()
+        if own:
             self._flushers[caller] = own
             self._skips.set()
         try:
             while waiting := {
                 link
                 for link in self._outstanding
-                if not self._skippable(link, self._excluded(own is not None, closing))
+                if not self._skippable(link, self._excluded(bool(own), closing))
             }:
                 self._skips.clear()
                 skipped = asyncio.ensure_future(self._skips.wait())
@@ -545,7 +546,7 @@ class AsyncPendingVerdicts:
                 finally:
                     skipped.cancel()
         finally:
-            if caller is not None and own is not None:
+            if own:
                 self._flushers.pop(caller, None)
 
 
