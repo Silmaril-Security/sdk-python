@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +21,12 @@ from silmaril_security.sdk import (
     HookLabel,
     OutcomesCompatibilityError,
     SilmarilApiError,
+)
+from silmaril_security.sdk._pending import (
+    AsyncPendingVerdicts,
+    Deferred,
+    PendingVerdicts,
+    _Unevaluated,
 )
 from silmaril_security.sdk._rules import merge_outcomes
 
@@ -937,10 +945,6 @@ def test_outcomes_that_are_not_a_mapping_are_refused():
 
 
 def test_a_flush_that_does_not_complete_leaves_the_error_for_the_next():
-    from concurrent.futures import Future
-
-    from silmaril_security.sdk._pending import _Unevaluated
-
     unevaluated = _Unevaluated()
     failed: Future[Any] = Future()
     failed.set_exception(OutcomesCompatibilityError("not evaluated"))
@@ -955,10 +959,6 @@ def test_a_flush_that_does_not_complete_leaves_the_error_for_the_next():
 
 
 def test_a_decision_that_cannot_be_scheduled_fails_instead_of_waiting_forever():
-    from concurrent.futures import Future
-
-    from silmaril_security.sdk._pending import PendingVerdicts
-
     pending = PendingVerdicts(1, 1)
     pending._deciders.shutdown()
     classified: Future[str] = Future()
@@ -970,10 +970,6 @@ def test_a_decision_that_cannot_be_scheduled_fails_instead_of_waiting_forever():
 
 
 def test_a_verdict_no_handler_decides_is_decided_where_it_arrives_and_any_other_on_the_queues_workers():
-    from concurrent.futures import Future
-
-    from silmaril_security.sdk._pending import PendingVerdicts
-
     pending = PendingVerdicts(1, 1)
     threads: list[Any] = []
     for handled in (False, True):
@@ -989,10 +985,6 @@ def test_a_verdict_no_handler_decides_is_decided_where_it_arrives_and_any_other_
 
 
 def test_a_handler_that_waits_on_another_handled_decision_does_not_deadlock():
-    from concurrent.futures import Future
-
-    from silmaril_security.sdk._pending import PendingVerdicts
-
     pending = PendingVerdicts(1, 1)
     inner_classified: Future[str] = Future()
 
@@ -1008,11 +1000,74 @@ def test_a_handler_that_waits_on_another_handled_decision_does_not_deadlock():
     assert decided.result(10) == "inner"
 
 
+def test_handlers_of_queued_checks_share_a_bounded_pool_that_flush_waits_for():
+    pending = PendingVerdicts(1, 2)
+    release = threading.Event()
+    lock = threading.Lock()
+    running: list[int] = []
+    peak: list[int] = []
+
+    def decide(_verdict: str) -> str:
+        with lock:
+            running.append(1)
+            peak.append(len(running))
+        release.wait(5)
+        with lock:
+            running.pop()
+        return "decided"
+
+    decisions = []
+    for _ in range(3):
+        classified: Future[str] = Future()
+        decisions.append(pending.then(classified, decide, lambda _verdict: True))
+        classified.set_result("verdict")
+    drained = threading.Thread(target=pending.drain)
+    drained.start()
+    time.sleep(0.2)
+
+    assert max(peak) == 2 and drained.is_alive()
+    release.set()
+    drained.join(5)
+    assert not drained.is_alive()
+    assert [decision.result(1) for decision in decisions] == ["decided"] * 3
+
+
+@pytest.mark.asyncio
+async def test_an_async_drain_waits_for_tracked_handlers_and_a_handler_can_flush():
+    pending = AsyncPendingVerdicts(1, 2)
+    release = asyncio.Event()
+    finished: list[bool] = []
+
+    async def handler() -> None:
+        await release.wait()
+        finished.append(True)
+
+    tracked = pending.track(handler())
+    drained = asyncio.ensure_future(pending.drain())
+    await asyncio.sleep(0.05)
+    assert not drained.done()
+    release.set()
+    await asyncio.wait_for(drained, 5)
+    assert finished == [True] and tracked.done()
+
+    async def flushing() -> str:
+        await pending.drain(asyncio.current_task())
+        return "flushed"
+
+    assert await asyncio.wait_for(pending.track(flushing()), 5) == "flushed"
+
+
+def test_a_handler_cannot_flush_the_queue_it_runs_on():
+    pending = PendingVerdicts(1, 2)
+    classified: Future[str] = Future()
+    decided = pending.then(classified, lambda _verdict: pending.drain(), lambda _verdict: True)
+    classified.set_result("verdict")
+
+    with pytest.raises(RuntimeError, match="flush"):
+        decided.result(5)
+
+
 def test_abandoning_a_scope_stops_its_pending_decisions():
-    from concurrent.futures import Future
-
-    from silmaril_security.sdk._pending import Deferred
-
     deferred = Deferred()
     waiting: Future[str] = Future()
     done: Future[str] = Future()
@@ -1059,8 +1114,6 @@ async def test_a_batch_is_refused_only_when_an_items_hook_would_send_custom_outc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_hooks_may_be_any_iterable_of_hook_labels_and_are_kept(kind):
-    from collections import deque
-
     shared = deque([HookLabel.TOOL_CALL])
     runtime = connect(
         kind,
@@ -1083,8 +1136,7 @@ async def test_hooks_may_be_any_iterable_of_hook_labels_and_are_kept(kind):
     ]
 
 
-@pytest.mark.asyncio
-async def test_an_async_handler_whose_call_next_timed_out_keeps_the_block():
+def test_an_async_handler_whose_call_next_timed_out_keeps_the_block_where_python_can_tell():
     async def impatient(_ctx: Any, call_next: Any) -> None:
         try:
             await asyncio.wait_for(call_next(), 0.01)
@@ -1095,10 +1147,41 @@ async def test_an_async_handler_whose_call_next_timed_out_keeps_the_block():
         await asyncio.sleep(1)
         return "late"
 
-    runtime = connect("async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": impatient}})
+    async def call() -> Any:
+        runtime = connect(
+            "async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": impatient}}
+        )
+        return await runtime.client.protect(slow, text="event")
 
-    with pytest.raises(FirewallBlockedException):
-        await runtime.client.protect(slow, text="event")
+    with pytest.raises(FirewallBlockedException if hasattr(asyncio.Task, "cancelling") else asyncio.CancelledError):
+        asyncio.run(call())
+
+
+def test_a_cancelled_caller_is_cancelled_even_when_a_handler_swallows_the_cancellation():
+    async def call() -> Any:
+        entered = asyncio.Event()
+
+        async def swallowing(_ctx: Any, call_next: Any) -> None:
+            entered.set()
+            try:
+                await call_next()
+            except asyncio.CancelledError:
+                return None
+
+        async def slow() -> str:
+            await asyncio.sleep(5)
+            return "late"
+
+        runtime = connect(
+            "async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": swallowing}}
+        )
+        protected = asyncio.ensure_future(runtime.client.protect(slow, text="event"))
+        await asyncio.wait_for(entered.wait(), 5)
+        protected.cancel()
+        return await protected
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(call())
 
 
 @pytest.mark.asyncio

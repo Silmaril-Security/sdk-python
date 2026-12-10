@@ -463,7 +463,11 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         async def decided() -> _Decision:
             return await self._adispatch(await checked, text, hook, tool_name, metadata)
 
-        task = asyncio.ensure_future(decided())
+        task = (
+            self.firewall._pending.track(decided())
+            if isinstance(self.firewall, AsyncFirewall)
+            else asyncio.ensure_future(decided())
+        )
         task.add_done_callback(_retrieve)
         return task
 

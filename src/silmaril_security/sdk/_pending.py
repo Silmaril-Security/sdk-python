@@ -6,13 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from threading import Lock, local
+from threading import Lock, Thread, local
 from typing import Any, TypeVar
 
 from silmaril_security.sdk.exceptions import OutcomesCompatibilityError
@@ -154,7 +153,9 @@ class PendingVerdicts:
         self._executor = ThreadPoolExecutor(
             max_workers=max_concurrent, thread_name_prefix="silmaril-classify"
         )
-        self._deciders = ThreadPoolExecutor(max_workers=sys.maxsize, thread_name_prefix="silmaril-outcome")
+        self._deciders = ThreadPoolExecutor(
+            max_workers=max_concurrent * max_queued, thread_name_prefix="silmaril-outcome"
+        )
         self._lock = Lock()
         self._worker = local()
         self._depths = _Depths(max_concurrent, max_queued)
@@ -214,19 +215,31 @@ class PendingVerdicts:
         """
         decided: Future[_Result] = Future()
         context = copy_context()
+        nested = getattr(self._worker, "deciding", False)
+        with self._lock:
+            self._outstanding.add(decided)
+        decided.add_done_callback(self._forget)
 
         def run(done: Future[_Verdict]) -> None:
             if not decided.set_running_or_notify_cancel():
                 return
+            active = getattr(self._worker, "active", False)
+            deciding = getattr(self._worker, "deciding", False)
+            self._worker.active = self._worker.deciding = True
             try:
                 decided.set_result(context.run(decide, done.result()))
             except BaseException as error:
                 decided.set_exception(error)
+            finally:
+                self._worker.active, self._worker.deciding = active, deciding
 
         def start(done: Future[_Verdict]) -> None:
             try:
                 if not done.cancelled() and done.exception() is None and handled(done.result()):
-                    self._deciders.submit(run, done)
+                    if nested:
+                        Thread(target=run, args=(done,), name="silmaril-outcome-nested").start()
+                    else:
+                        self._deciders.submit(run, done)
                     return
             except BaseException as error:
                 if decided.set_running_or_notify_cancel():
@@ -237,6 +250,10 @@ class PendingVerdicts:
         classified.add_done_callback(start)
         decided.add_done_callback(lambda done: done.cancelled() and classified.cancel())
         return decided
+
+    def _forget(self, done: Future[Any]) -> None:
+        with self._lock:
+            self._outstanding.discard(done)
 
     def _run(
         self,
@@ -374,6 +391,16 @@ class AsyncPendingVerdicts:
                 verdict.set_result(sending.result())
         finally:
             release()
+
+    def track(self, decision: Awaitable[_Result]) -> asyncio.Task[_Result]:
+        async def tracked() -> _Result:
+            _ASYNC_LINK.set(asyncio.current_task())
+            return await decision
+
+        task = asyncio.ensure_future(tracked())
+        self._outstanding.add(task)
+        task.add_done_callback(self._outstanding.discard)
+        return task
 
     def _finish(
         self, done: asyncio.Task[None], conversation: str | None, background: bool

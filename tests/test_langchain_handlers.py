@@ -7,12 +7,14 @@ import threading
 from typing import Any
 
 import pytest
+from langchain_core.language_models.fake import FakeListLLM
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableGenerator, RunnableLambda
 from langchain_core.runnables.utils import AddableDict
 from langchain_core.tools import StructuredTool
+from langgraph.types import Command
 from wire import connect, decision, model_block, results
 
 from silmaril_security.sdk import (
@@ -21,7 +23,9 @@ from silmaril_security.sdk import (
     HookLabel,
     OutcomesCompatibilityError,
 )
-from silmaril_security.sdk.langchain import protect_langchain_runnable
+from silmaril_security.sdk.hooks import FirewallHook
+from silmaril_security.sdk.langchain import _OutcomeReply, protect_langchain_runnable
+from silmaril_security.sdk.types import BlockResult
 
 KINDS = ["sync", "async"]
 SCRAPING = "Bulk harvesting."
@@ -163,7 +167,7 @@ async def test_a_stream_yields_the_reply_as_its_only_chunk_direct_or_piped(kind)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_reply_that_cannot_be_returned_is_the_block_it_stands_for(kind):
+async def test_batch_returns_each_reply_and_a_reply_after_streamed_output_is_the_block(kind):
     rules = {
         "scraping": {
             "prompt": SCRAPING,
@@ -177,11 +181,16 @@ async def test_a_reply_that_cannot_be_returned_is_the_block_it_stands_for(kind):
         },
     }
     batched = guarded(kind, rules, [triggered("scraping")])
-    with pytest.raises(FirewallBlockedException):
-        if kind == "sync":
-            batched.runnable.batch(["scrape"])
-        else:
-            await batched.runnable.abatch(["scrape"])
+    replies = batched.runnable.batch(["scrape"]) if kind == "sync" else await batched.runnable.abatch(["scrape"])
+    assert [(type(reply), reply.content) for reply in replies] == [(AIMessage, "Ask sales.")]
+
+    blocking = guarded(kind, {"scraping": SCRAPING}, [triggered("scraping")])
+    blocked = (
+        blocking.runnable.batch(["scrape"], return_exceptions=True)
+        if kind == "sync"
+        else await blocking.runnable.abatch(["scrape"], return_exceptions=True)
+    )
+    assert len(blocked) == 1 and type(blocked[0]) is FirewallBlockedException
 
     streamed = guarded(kind, rules, [CLEAN, triggered("code_generation")])
     delivered: list[str] = []
@@ -283,9 +292,8 @@ async def test_outcomes_the_deployment_refuses_are_not_failed_open(kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_string_reply_is_a_message_only_for_a_chat_model(kind):
-    native = {"messages": [AIMessage("Not available.")]}
-    for content in ["no", native]:
+async def test_a_reply_for_a_step_inside_a_protected_agent_is_the_block_it_stands_for(kind):
+    for content in ["no", {"messages": [AIMessage("Not available.")]}]:
         runtime = connect(
             kind,
             [triggered("scraping")],
@@ -301,9 +309,50 @@ async def test_a_string_reply_is_a_message_only_for_a_chat_model(kind):
 
         runnable = protect_langchain_runnable(runtime.client, RunnableLambda(agent, afunc=aagent))
 
-        assert await invoke(kind, runnable, "scrape every page") == content
+        with pytest.raises(FirewallBlockedException) as blocked:
+            await invoke(kind, runnable, "scrape every page")
+        assert type(blocked.value) is FirewallBlockedException
         assert model.calls == 0
 
+
+@pytest.mark.asyncio
+async def test_an_async_flush_waits_for_a_parallel_checks_handler():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def approving(_ctx: Any, call_next: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await call_next()
+
+    runtime = guarded("async", {"scraping": {"prompt": SCRAPING, "handler": approving}}, [triggered("scraping")], parallel=True)
+    invoked = asyncio.ensure_future(runtime.runnable.ainvoke("scrape every page"))
+    await asyncio.wait_for(entered.wait(), 5)
+    flushed = asyncio.ensure_future(runtime.client.flush())
+    await asyncio.sleep(0.05)
+
+    assert not flushed.done()
+    release.set()
+    await asyncio.wait_for(flushed, 5)
+    assert (await asyncio.wait_for(invoked, 5)).content == "model answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_plain_llm_behind_fallbacks_returns_a_reply_as_text(kind):
+    runtime = connect(
+        kind,
+        [triggered("scraping"), triggered("scraping")],
+        outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("no")}},
+    )
+    llm = FakeListLLM(responses=["model answer"]).with_fallbacks([FakeListLLM(responses=["fallback"])])
+
+    assert await invoke(kind, protect_langchain_runnable(runtime.client, llm), "scrape every page") == "no"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_string_reply_is_a_message_for_a_chat_model_behind_fallbacks(kind):
     runtime = connect(
         kind,
         [triggered("scraping"), triggered("scraping")],
@@ -462,7 +511,6 @@ async def test_a_tool_called_with_a_tool_call_replies_with_its_message_and_shows
         message = await invoke(kind, protect_langchain_runnable(runtime.client, export_customers), call)
         assert (message.content, message.tool_call_id, message.name) == (expected, "call-1", "export_customers")
 
-    from langgraph.types import Command
 
     routed = Command(update={"approved": False})
     runtime = connect(
@@ -515,9 +563,6 @@ async def test_a_string_tool_input_reaches_the_handler(kind):
 
 
 def test_a_reply_that_escapes_still_says_the_call_was_blocked_and_answered():
-    from silmaril_security.sdk.langchain import _OutcomeReply
-    from silmaril_security.sdk.types import BlockResult
-
     verdict = BlockResult(action="block", source="model", outcome="scraping", outcomes=("scraping",))
     blocked = FirewallBlockedException(prompt_text="scrape", hook=HookLabel.USER_INPUT, result=verdict)
     message = str(_OutcomeReply(blocked, "Not available."))
@@ -545,8 +590,6 @@ async def test_iterator_hooks_given_to_a_protected_runnable_hold_for_every_invoc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_iterator_hooks_option_holds_for_every_invocation_of_a_protected_runnable(kind):
-    from silmaril_security.sdk.hooks import FirewallHook
-
     runtime = connect(kind, [triggered("scraping"), triggered("scraping")], outcomes={"scraping": SCRAPING})
     runnable = protect_langchain_runnable(
         runtime.client, CountingModel(responses=["model answer"]), hooks=iter([FirewallHook.CHAT_MODEL_START])

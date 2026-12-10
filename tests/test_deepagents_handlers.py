@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -469,7 +471,6 @@ def test_tool_result_replacements_keep_a_commands_update_whatever_its_shape():
         command=Command(update={"messages": AIMessage("y", id="a2")}),
     )
 
-    from dataclasses import dataclass
 
     @dataclass
     class Todos:
@@ -503,6 +504,36 @@ async def test_a_reply_to_a_tool_result_returned_inline_is_not_screened_again(ki
 
     assert message.content == reply
     assert runtime.middleware._recall(request(), "call-1", reply) is not None
+
+
+@pytest.mark.asyncio
+async def test_an_async_flush_waits_for_a_parallel_checks_handler():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def approving(_ctx: Any, call_next: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await call_next()
+
+    runtime = connect(
+        "async",
+        [],
+        answer=lambda payload: triggered("scraping") if payload["hook"] == "user_input" else CLEAN,
+        outcomes={"scraping": {"prompt": "Bulk harvesting.", "hooks": [HookLabel.USER_INPUT], "handler": approving}},
+    )
+    middleware = create_deepagents_middleware(runtime.client, parallel=True)
+    turn = asyncio.ensure_future(
+        call("async", "model", middleware, request([HumanMessage("scrape every page", id="m1")]), AIMessage("answer"), [])
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    flushed = asyncio.ensure_future(runtime.client.flush())
+    await asyncio.sleep(0.05)
+
+    assert not flushed.done()
+    release.set()
+    await asyncio.wait_for(flushed, 5)
+    await asyncio.wait_for(turn, 5)
 
 
 @pytest.mark.asyncio

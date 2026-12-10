@@ -432,19 +432,26 @@ prompt first, then custom outcomes, each in the order you declared them. A handl
 
 In parallel mode an adapter queues only the classification and its
 `on_classify` report. Handlers run outside the client's queue, the synchronous
-client's on outcome threads it reuses and adds while every one is busy, so a
-handler that waits on a person or calls the client again never holds a slot
-other checks need. `flush()` does not wait for them, and the run they belong to
-joins them at its next boundary. A run that fails cancels the handlers it has
-not joined; a synchronous handler already running finishes on its thread, and
-the interpreter waits for it at exit, so an audit write is not cut short. Give
-a handler that waits on a person a timeout.
+client's on up to `max_concurrent` × `max_queued` outcome threads, so a handler
+that waits on a person or calls the client again never holds a slot other
+checks need. A check a handler itself starts is decided on its own thread, so
+a handler waiting on it cannot be stuck behind a full pool. `flush()` waits for
+running handlers too, and a handler cannot call `flush()` itself. The run a handler belongs to joins it at its next boundary. A
+run that fails cancels the handlers it has not joined; a synchronous handler
+already running finishes on its thread, and the interpreter waits for it at
+exit, so an audit write is not cut short. Give a handler that waits on a person
+a timeout.
 
 In `AsyncFirewall.protect()`, a failure of the operation ends the call at once
 while the verdict is pending. Once the verdict has arrived, the failure reaches
 the handlers through `call_next()`, so a handler can catch it. The synchronous
 `protect()` runs the operation before any handler, so its failure always ends
 the call.
+
+A caller cancelled while a handler awaits `call_next()` is cancelled even if the
+handler catches the cancellation. A handler whose own wait on `call_next()`
+times out keeps the block, except on Python 3.10, which cannot tell the two
+apart, so there the call ends with the cancellation.
 
 A `with_fallbacks()` chain treats a block or a reply as a failure and tries the
 next runnable, which is checked in turn. Set `exceptions_to_handle` to your
@@ -466,7 +473,7 @@ What a reply becomes:
 
 | Surface | Reply |
 | --- | --- |
-| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`), the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
+| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`), the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet, and `batch()` gives each input what `invoke()` would. A reply to a step nested inside a protected runnable that is neither a chat model nor a tool, such as a tool call inside a protected agent, is the `FirewallBlockedException` it stands for, as is a reply to output that already streamed. |
 | Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`. |
 | A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 

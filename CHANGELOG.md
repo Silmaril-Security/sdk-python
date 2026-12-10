@@ -22,7 +22,12 @@
   `FirewallMiddlewareError`. A call with custom outcomes never falls back to
   version 1 of the classify API.
 - `flush()` can now raise: it raises the `OutcomesCompatibilityError` of a
-  background check whose custom outcomes the deployment did not evaluate.
+  background check whose custom outcomes the deployment did not evaluate. It
+  also waits for the outcome handlers of queued checks, which run on up to
+  `max_concurrent` × `max_queued` threads.
+- `protect_langchain_runnable()` replies with a handler's result from
+  `invoke()`, streams and `batch()`. A reply to a step nested inside a protected
+  runnable that is neither a chat model nor a tool is the block it stands for.
 - A verdict remembered for a conversation is keyed by the outcome rules its
   check was enforced under.
 - Deprecate `classify_batch()`, which now emits `DeprecationWarning`. Send one

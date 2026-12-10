@@ -319,9 +319,10 @@ def _started(continuation: Awaitable[Any]) -> asyncio.Task[Any]:
 
 
 def _cancelling() -> bool:
-    """Whether the running task is itself being cancelled."""
+    """Whether the running task is itself being cancelled. Python 3.10 cannot tell, so it counts as yes."""
     task = asyncio.current_task()
-    return task is not None and bool(getattr(task, "cancelling", lambda: 0)())
+    cancelling = getattr(task, "cancelling", None)
+    return task is not None and (cancelling is None or bool(cancelling()))
 
 
 async def _abandon(call_next: _Continuation) -> None:

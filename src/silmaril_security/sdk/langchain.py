@@ -76,6 +76,7 @@ from silmaril_security.sdk.types import (
 
 try:
     from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
+    from langchain_core.language_models import BaseLanguageModel
     from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolMessage
     from langchain_core.runnables import Runnable, RunnableBinding, RunnableConfig
@@ -118,13 +119,13 @@ class _OutcomeReply(FirewallBlockedException):
 
 
 def _outcome_context(
-    handler: SilmarilFirewallHandler,
+    answers: bool,
     blocked: Callable[[], FirewallBlockedException],
     text: str,
     metadata: ClassificationMetadata,
     tool_input: Any = None,
 ) -> OutcomeContext:
-    """What an outcome handler sees. Only a protected runnable can return a reply."""
+    """What an outcome handler sees. Only a protected runnable's own run can return a reply."""
     block = blocked()
 
     def raise_block() -> Any:
@@ -139,27 +140,27 @@ def _outcome_context(
         tool_input=tool_input,
         metadata=metadata,
         _block=raise_block,
-        _respond=lambda content: _reply_or_block(handler, blocked, content),
+        _respond=lambda content: _reply_or_block(answers, blocked, content),
     )
 
 
 def _reply_or_block(
-    handler: SilmarilFirewallHandler, blocked: Callable[[], FirewallBlockedException], content: Any
+    answers: bool, blocked: Callable[[], FirewallBlockedException], content: Any
 ) -> _OutcomeReply:
-    """A protected runnable returns a reply; a bare callback handler cannot, so it blocks."""
-    if not handler._replies:
+    """A protected runnable's own run returns a reply; a callback handler or an inner step blocks."""
+    if not answers:
         raise blocked()
     return _OutcomeReply(blocked(), content)
 
 
 def _settle_handlers(
-    handler: SilmarilFirewallHandler, returned: Any, blocked: Callable[[], FirewallBlockedException]
+    answers: bool, returned: Any, blocked: Callable[[], FirewallBlockedException]
 ) -> None:
     """Raise unless the handlers let the event continue. A callback cannot return a value."""
     if isinstance(returned, _OutcomeReply):
         raise returned
     if returned is not CONTINUED:
-        raise _OutcomeReply(blocked(), returned) if handler._replies else blocked()
+        raise _OutcomeReply(blocked(), returned) if answers else blocked()
 
 
 class SilmarilFirewallHandler(BaseCallbackHandler):
@@ -198,6 +199,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         self.outcomes = snapshot_outcomes(outcomes)
         firewall._rules(None, self.outcomes)
         self._replies = False
+        self._replies_from_any_run = False
         self._enabled_hooks = resolve_hooks(hooks)
         self.include_system = include_system
         self.include_tool = include_tool
@@ -276,7 +278,10 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
     ) -> None:
         metadata = self._thread_runs.metadata(run_id)
         classified = partial(self._classified, text, hook_label, tool_name, metadata)
-        decide = partial(self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input)
+        answers = self._replies and (self._replies_from_any_run or self._thread_runs.root(run_id) == str(run_id))
+        decide = partial(
+            self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input, answers=answers
+        )
         conversation = conversation_id(metadata)
         if self.background:
             self.firewall._pending.submit(lambda: decide(classified()), conversation, background=True)
@@ -345,6 +350,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         result: BlockResult | None,
         *,
         tool_input: Any = None,
+        answers: bool = False,
     ) -> None:
         """Enforce one reported verdict, running its outcome handlers outside the queue."""
         if result is None:
@@ -360,10 +366,10 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
             )
             returned = run_handlers(
                 self.firewall._rules(hook_label, self.outcomes),
-                _outcome_context(self, blocked, text, metadata, tool_input),
+                _outcome_context(answers, blocked, text, metadata, tool_input),
                 lambda: CONTINUED,
             )
-            _settle_handlers(self, returned, blocked)
+            _settle_handlers(answers, returned, blocked)
             return
         self.firewall._verdicts.remember(key, False)
 
@@ -615,7 +621,11 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
     ) -> None:
         metadata = self._thread_runs.metadata(run_id)
         classified = partial(self._classified, text, hook_label, tool_name, metadata)
-        decide = partial(self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input)
+        handler = self._sync_handler
+        answers = handler._replies and (handler._replies_from_any_run or self._thread_runs.root(run_id) == str(run_id))
+        decide = partial(
+            self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input, answers=answers
+        )
         conversation = conversation_id(metadata)
 
         async def queued(checked: Awaitable[BlockResult | None]) -> None:
@@ -630,7 +640,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         elif not self._sync_handler.parallel:
             await decide(await classified())
         elif hook_label in _DEFERRED_LABELS:
-            verdict = asyncio.ensure_future(queued(self._pending.submit(classified, conversation)))
+            verdict = self._pending.track(queued(self._pending.submit(classified, conversation)))
             verdict.add_done_callback(_retrieve)
             self._deferred.add(self._thread_runs.root(run_id), verdict)
         else:
@@ -686,6 +696,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         result: BlockResult | None,
         *,
         tool_input: Any = None,
+        answers: bool = False,
     ) -> None:
         """Enforce one reported verdict, running its outcome handlers outside the queue."""
         if result is None:
@@ -705,10 +716,10 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
 
             returned = await run_handlers_async(
                 self._sync_handler.firewall._rules(hook_label, self._sync_handler.outcomes),
-                _outcome_context(self._sync_handler, blocked, text, metadata, tool_input),
+                _outcome_context(answers, blocked, text, metadata, tool_input),
                 continued,
             )
-            _settle_handlers(self._sync_handler, returned, blocked)
+            _settle_handlers(answers, returned, blocked)
             return
         self._sync_handler.firewall._verdicts.remember(key, False)
 
@@ -1038,7 +1049,9 @@ def protect_langchain_runnable(
 
     def make_callbacks(config):
         handler = handler_type(firewall, **handler_options)
-        getattr(handler, "_sync_handler", handler)._replies = True
+        replying = getattr(handler, "_sync_handler", handler)
+        replying._replies = True
+        replying._replies_from_any_run = isinstance(answering, BaseLanguageModel) or tool
         register_handler(handler)
         normalized = ensure_config(config)
         _, identity = thread_identity(normalized, ambient=False)
@@ -1084,6 +1097,16 @@ def protect_langchain_runnable(
                 return await super().ainvoke(input, config, **kwargs)
             except _OutcomeReply as reply:
                 return _reply(reply, chat_model=chat_model, tool_call=tool_call(input))
+
+        def batch(
+            self, inputs: list[_Input], config: Any = None, *, return_exceptions: bool = False, **kwargs: Any
+        ) -> list[_Output]:
+            return Runnable.batch(self, inputs, config, return_exceptions=return_exceptions, **kwargs)
+
+        async def abatch(
+            self, inputs: list[_Input], config: Any = None, *, return_exceptions: bool = False, **kwargs: Any
+        ) -> list[_Output]:
+            return await Runnable.abatch(self, inputs, config, return_exceptions=return_exceptions, **kwargs)
 
         def _stream_binding(self, created_handlers):
             return RunnableBinding(
