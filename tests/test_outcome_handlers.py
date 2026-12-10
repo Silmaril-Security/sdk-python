@@ -544,6 +544,11 @@ def test_a_remembered_verdict_is_keyed_by_the_rules_its_check_is_enforced_under(
 
     unhashable = {"scraping": {"prompt": SCRAPING, "handler": Approver([])}}
     assert firewall()._outcomes_hash("user_input", unhashable) == firewall()._outcomes_hash("user_input", unhashable)
+    replaced = {
+        firewall()._outcomes_hash("user_input", {"scraping": {"prompt": SCRAPING, "handler": Approver([])}})
+        for _ in range(5)
+    }
+    assert len(replaced) == 5
 
 
 @pytest.mark.asyncio

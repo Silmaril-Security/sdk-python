@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import re
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from itertools import count
@@ -26,6 +27,8 @@ _Result = TypeVar("_Result")
 _HANDLER_IDS: WeakKeyDictionary[Any, int] = WeakKeyDictionary()
 _HANDLER_COUNT = count()
 _HANDLER_LOCK = Lock()
+_HELD_HANDLERS: OrderedDict[int, tuple[Any, int]] = OrderedDict()
+_MAX_HELD_HANDLERS = 1024
 
 
 @dataclass(frozen=True)
@@ -130,15 +133,26 @@ def wire_outcomes(rules: Rules) -> dict[str, str] | None:
     return prompts or None
 
 
-def _handler_id(handler: Any) -> int | str:
+def _handler_id(handler: Any) -> int:
     with _HANDLER_LOCK:
         try:
             known = _HANDLER_IDS.get(handler)
             if known is None:
                 known = _HANDLER_IDS[handler] = next(_HANDLER_COUNT)
+            return known
         except TypeError:
-            return f"object {id(handler)}"
-        return known
+            return _held_handler_id(handler)
+
+
+def _held_handler_id(handler: Any) -> int:
+    held = _HELD_HANDLERS.get(id(handler))
+    if held is None:
+        held = _HELD_HANDLERS[id(handler)] = (handler, next(_HANDLER_COUNT))
+        if len(_HELD_HANDLERS) > _MAX_HELD_HANDLERS:
+            _HELD_HANDLERS.popitem(last=False)
+    else:
+        _HELD_HANDLERS.move_to_end(id(handler))
+    return held[1]
 
 
 def sent_outcomes(rules: Rules) -> dict[str, Any]:
