@@ -6,7 +6,7 @@ import asyncio
 import threading
 import time
 from collections import deque
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,8 +21,10 @@ from silmaril_security.sdk import (
     HookLabel,
     OutcomesCompatibilityError,
     SilmarilApiError,
+    _pending,
 )
 from silmaril_security.sdk._pending import (
+    MAX_OUTCOME_THREADS,
     AsyncPendingVerdicts,
     Deferred,
     PendingVerdicts,
@@ -984,7 +986,8 @@ def test_a_verdict_no_handler_decides_is_decided_where_it_arrives_and_any_other_
     assert threads[1].name.startswith("silmaril-outcome") and not threads[1].daemon
 
 
-def test_a_handler_that_waits_on_another_handled_decision_does_not_deadlock():
+def test_a_handler_that_waits_on_another_handled_decision_does_not_deadlock(monkeypatch):
+    monkeypatch.setattr(_pending, "MAX_OUTCOME_THREADS", 1)
     pending = PendingVerdicts(1, 1)
     inner_classified: Future[str] = Future()
 
@@ -1001,6 +1004,8 @@ def test_a_handler_that_waits_on_another_handled_decision_does_not_deadlock():
 
 
 def test_handlers_of_queued_checks_share_a_bounded_pool_that_flush_waits_for():
+    assert PendingVerdicts(1, 1)._deciders._max_workers == MAX_OUTCOME_THREADS == 2048
+
     pending = PendingVerdicts(1, 2)
     release = threading.Event()
     lock = threading.Lock()
@@ -1025,7 +1030,7 @@ def test_handlers_of_queued_checks_share_a_bounded_pool_that_flush_waits_for():
     drained.start()
     time.sleep(0.2)
 
-    assert max(peak) == 2 and drained.is_alive()
+    assert max(peak) == 3 and drained.is_alive()
     release.set()
     drained.join(5)
     assert not drained.is_alive()
@@ -1037,12 +1042,14 @@ async def test_an_async_drain_waits_for_tracked_handlers_and_a_handler_can_flush
     pending = AsyncPendingVerdicts(1, 2)
     release = asyncio.Event()
     finished: list[bool] = []
+    classified = asyncio.get_running_loop().create_future()
+    classified.set_result(None)
 
     async def handler() -> None:
         await release.wait()
         finished.append(True)
 
-    tracked = pending.track(handler())
+    tracked = pending.track(handler(), classified)
     drained = asyncio.ensure_future(pending.drain())
     await asyncio.sleep(0.05)
     assert not drained.done()
@@ -1054,7 +1061,27 @@ async def test_an_async_drain_waits_for_tracked_handlers_and_a_handler_can_flush
         await pending.drain(asyncio.current_task())
         return "flushed"
 
-    assert await asyncio.wait_for(pending.track(flushing()), 5) == "flushed"
+    assert await asyncio.wait_for(pending.track(flushing(), classified), 5) == "flushed"
+
+
+def test_a_check_a_handler_starts_on_another_thread_does_not_deadlock():
+    pending = PendingVerdicts(1, 1)
+    inner_classified: Future[str] = Future()
+
+    def inner_check() -> str:
+        inner = pending.then(inner_classified, lambda verdict: verdict, lambda _verdict: True)
+        inner_classified.set_result("inner")
+        return inner.result(5)
+
+    def outer(_verdict: str) -> str:
+        with ThreadPoolExecutor(1) as handoff:
+            return handoff.submit(inner_check).result(10)
+
+    outer_classified: Future[str] = Future()
+    decided = pending.then(outer_classified, outer, lambda _verdict: True)
+    outer_classified.set_result("outer")
+
+    assert decided.result(15) == "inner"
 
 
 def test_a_handler_cannot_flush_the_queue_it_runs_on():

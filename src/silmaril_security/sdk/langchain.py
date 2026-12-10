@@ -640,7 +640,8 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         elif not self._sync_handler.parallel:
             await decide(await classified())
         elif hook_label in _DEFERRED_LABELS:
-            verdict = self._pending.track(queued(self._pending.submit(classified, conversation)))
+            submitted = self._pending.submit(classified, conversation)
+            verdict = self._pending.track(queued(submitted), submitted)
             verdict.add_done_callback(_retrieve)
             self._deferred.add(self._thread_runs.root(run_id), verdict)
         else:

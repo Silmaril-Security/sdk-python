@@ -26,6 +26,8 @@ RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default
 QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
 SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
 _ASYNC_LINK: ContextVar[asyncio.Task[None] | None] = ContextVar("silmaril_async_link", default=None)
+_DECIDING: ContextVar[bool] = ContextVar("silmaril_deciding", default=False)
+MAX_OUTCOME_THREADS = DEFAULT_MAX_CONCURRENT * DEFAULT_MAX_QUEUED
 
 _Verdict = TypeVar("_Verdict")
 _Result = TypeVar("_Result")
@@ -58,6 +60,11 @@ def release_slot() -> None:
     release = SLOT.get()
     if release is not None:
         release()
+
+
+def _deciding(decide: Callable[[_Verdict], _Result], verdict: _Verdict) -> _Result:
+    _DECIDING.set(True)
+    return decide(verdict)
 
 
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
@@ -153,9 +160,7 @@ class PendingVerdicts:
         self._executor = ThreadPoolExecutor(
             max_workers=max_concurrent, thread_name_prefix="silmaril-classify"
         )
-        self._deciders = ThreadPoolExecutor(
-            max_workers=max_concurrent * max_queued, thread_name_prefix="silmaril-outcome"
-        )
+        self._deciders = ThreadPoolExecutor(max_workers=MAX_OUTCOME_THREADS, thread_name_prefix="silmaril-outcome")
         self._lock = Lock()
         self._worker = local()
         self._depths = _Depths(max_concurrent, max_queued)
@@ -215,7 +220,7 @@ class PendingVerdicts:
         """
         decided: Future[_Result] = Future()
         context = copy_context()
-        nested = getattr(self._worker, "deciding", False)
+        nested = _DECIDING.get()
         with self._lock:
             self._outstanding.add(decided)
         decided.add_done_callback(self._forget)
@@ -224,14 +229,13 @@ class PendingVerdicts:
             if not decided.set_running_or_notify_cancel():
                 return
             active = getattr(self._worker, "active", False)
-            deciding = getattr(self._worker, "deciding", False)
-            self._worker.active = self._worker.deciding = True
+            self._worker.active = True
             try:
-                decided.set_result(context.run(decide, done.result()))
+                decided.set_result(context.run(_deciding, decide, done.result()))
             except BaseException as error:
                 decided.set_exception(error)
             finally:
-                self._worker.active, self._worker.deciding = active, deciding
+                self._worker.active = active
 
         def start(done: Future[_Verdict]) -> None:
             try:
@@ -309,7 +313,8 @@ class AsyncPendingVerdicts:
         self._depths = _Depths(max_concurrent, max_queued)
         self._tails: dict[str, asyncio.Task[None]] = {}
         self._outstanding: set[asyncio.Task[None]] = set()
-        self._previous: dict[asyncio.Task[None], asyncio.Task[None]] = {}
+        self._previous: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
+        self._links: dict[asyncio.Future[Any], asyncio.Task[None]] = {}
         self._closers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
         self._flushers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
         self._skips = asyncio.Event()
@@ -339,6 +344,8 @@ class AsyncPendingVerdicts:
         previous = self._tails.get(conversation) if conversation is not None else None
         link = loop.create_task(self._run(call, previous, verdict, background))
         self._outstanding.add(link)
+        self._links[verdict] = link
+        link.add_done_callback(lambda _done: self._links.pop(verdict, None))
         if previous is not None:
             self._previous[link] = previous
         if conversation is not None:
@@ -392,15 +399,22 @@ class AsyncPendingVerdicts:
         finally:
             release()
 
-    def track(self, decision: Awaitable[_Result]) -> asyncio.Task[_Result]:
+    def track(self, decision: Awaitable[_Result], after: asyncio.Future[Any]) -> asyncio.Task[_Result]:
         async def tracked() -> _Result:
             _ASYNC_LINK.set(asyncio.current_task())
             return await decision
 
         task = asyncio.ensure_future(tracked())
         self._outstanding.add(task)
-        task.add_done_callback(self._outstanding.discard)
+        link = self._links.get(after)
+        if link is not None:
+            self._previous[task] = link
+        task.add_done_callback(self._untrack)
         return task
+
+    def _untrack(self, done: asyncio.Task[Any]) -> None:
+        self._outstanding.discard(done)
+        self._previous.pop(done, None)
 
     def _finish(
         self, done: asyncio.Task[None], conversation: str | None, background: bool

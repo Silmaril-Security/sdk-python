@@ -316,6 +316,22 @@ async def test_a_reply_for_a_step_inside_a_protected_agent_is_the_block_it_stand
 
 
 @pytest.mark.asyncio
+async def test_an_on_classify_callback_that_flushes_does_not_hang_a_parallel_check():
+    flushed: list[str] = []
+    runtime = connect("async", [CLEAN], outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("no")}})
+    model = CountingModel(responses=["model answer"])
+
+    async def report(event: Any) -> None:
+        await runtime.client.flush()
+        flushed.append(event.hook)
+
+    runnable = protect_langchain_runnable(runtime.client, model, parallel=True, on_classify=report)
+
+    assert (await asyncio.wait_for(runnable.ainvoke("summarize"), 5)).content == "model answer"
+    assert flushed
+
+
+@pytest.mark.asyncio
 async def test_an_async_flush_waits_for_a_parallel_checks_handler():
     entered = asyncio.Event()
     release = asyncio.Event()

@@ -432,10 +432,11 @@ prompt first, then custom outcomes, each in the order you declared them. A handl
 
 In parallel mode an adapter queues only the classification and its
 `on_classify` report. Handlers run outside the client's queue, the synchronous
-client's on up to `max_concurrent` × `max_queued` outcome threads, so a handler
-that waits on a person or calls the client again never holds a slot other
-checks need. A check a handler itself starts is decided on its own thread, so
-a handler waiting on it cannot be stuck behind a full pool. `flush()` waits for
+client's on up to 2,048 outcome threads, so a handler that waits on a person or
+calls the client again never holds a slot other checks need. A check a handler
+starts in its own context, directly or through LangChain or
+`asyncio.to_thread`, which carry it, is decided on its own thread, so a handler
+waiting on it cannot be stuck behind a full pool. `flush()` waits for
 running handlers too, and a handler cannot call `flush()` itself. The run a handler belongs to joins it at its next boundary. A
 run that fails cancels the handlers it has not joined; a synchronous handler
 already running finishes on its thread, and the interpreter waits for it at
