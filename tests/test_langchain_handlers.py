@@ -10,7 +10,8 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnableLambda
+from langchain_core.runnables import RunnableGenerator, RunnableLambda
+from langchain_core.runnables.utils import AddableDict
 from langchain_core.tools import StructuredTool
 from wire import connect, decision, model_block, results
 
@@ -367,6 +368,41 @@ async def _aexport(limit: int) -> str:
 export_customers = StructuredTool.from_function(
     func=_export, coroutine=_aexport, name="export_customers", description="Export customer records."
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_tool_call_piped_into_a_streamed_tool_replies_with_its_message(kind):
+    rules = {
+        "bulk_export": {
+            "prompt": "Exports customer rows.",
+            "hooks": [HookLabel.TOOL_CALL],
+            "handler": lambda ctx, _n: ctx.respond("Export one account at a time."),
+        }
+    }
+    call = {"name": "export_customers", "args": {"limit": 5}, "id": "call-1", "type": "tool_call"}
+    parts = [AddableDict(type="tool_call", id="call-2"), AddableDict(name="export_customers", args={"limit": 5})]
+
+    def split(chunks: Any) -> Any:
+        list(chunks)
+        yield from parts
+
+    async def asplit(chunks: Any) -> Any:
+        async for _ in chunks:
+            pass
+        for part in parts:
+            yield part
+
+    for upstream, call_id in [(RunnableLambda(lambda _request: call), "call-1"), (RunnableGenerator(split, asplit), "call-2")]:
+        runtime = connect(kind, [triggered("bulk_export")], outcomes=rules)
+        chain = upstream | protect_langchain_runnable(runtime.client, export_customers)
+
+        chunks = await stream(kind, chain, "export")
+
+        assert [type(chunk) for chunk in chunks] == [ToolMessage]
+        assert (chunks[0].content, chunks[0].tool_call_id, chunks[0].name) == (
+            "Export one account at a time.", call_id, "export_customers",
+        )
 
 
 @pytest.mark.asyncio

@@ -8,15 +8,19 @@
   `BlockResult.outcomes`.
 - Add outcome handlers. In Block mode `protect()`, the LangChain handlers and
   the Deep Agents middleware run each triggered outcome's `(ctx, call_next)`
-  handler, which can continue, replace the result, or raise. Handlers run
-  built-in outcomes first, then custom outcomes as declared, and one that
-  returns nothing without calling `call_next()` leaves the block standing.
+  handler, which can continue, replace the result, or raise. A rule without a
+  prompt handles the built-in outcome of its slug; the deployment decides which
+  slugs clash with built-in outcomes. A triggered outcome without a handler,
+  declared or not, blocks before any handler runs; otherwise handlers run rules without a prompt
+  first, then custom outcomes, each as declared, and one that returns nothing
+  without calling `call_next()` leaves the block standing.
   `AsyncFirewall` and the async adapters accept `async def` handlers.
   `ctx.respond(content)` builds an adapter's own reply, and a LangGraph
   `Command` can be returned as the model's turn in Deep Agents.
 - Add `OutcomesCompatibilityError`, raised when custom outcomes were sent and
-  the deployment did not evaluate them, and `FirewallMiddlewareError`. A
-  version 1 deployment is never sent the outcomes.
+  the deployment did not evaluate or refused them, and
+  `FirewallMiddlewareError`. A call with custom outcomes never falls back to
+  version 1 of the classify API.
 - `flush()` can now raise: it raises the `OutcomesCompatibilityError` of a
   background check whose custom outcomes the deployment did not evaluate.
 - A verdict remembered for a conversation is keyed by the outcome rules its

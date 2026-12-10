@@ -36,10 +36,8 @@ from silmaril_security.sdk._pending import (
     validate_limits,
 )
 from silmaril_security.sdk._rules import (
-    Rules,
+    OutcomeLayers,
     merge_outcomes,
-    outcomes_hash,
-    rules_for,
     run_handlers,
     snapshot_outcomes,
     wire_outcomes,
@@ -154,15 +152,6 @@ def _require_review_acknowledgement(
     return requested
 
 
-def _as_result(content: _Result) -> _Result:
-    return content
-
-
-def _version1_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """The request a version 1 deployment is sent: never the custom outcomes it cannot evaluate."""
-    return {key: value for key, value in payload.items() if key != "outcomes"}
-
-
 def _block_result_from_json(
     item: Any,
     *,
@@ -200,9 +189,18 @@ def _refused_outcomes(
     except ValueError:
         return None
     detail = refusal.get("detail") if isinstance(refusal, Mapping) else None
-    if not isinstance(detail, str) or "outcome" not in detail.lower():
+    if not _names_outcomes(detail):
         return None
-    return OutcomesCompatibilityError(f"the deployment refused the request: {detail[:300]}")
+    return OutcomesCompatibilityError(f"the deployment refused the request: {error.body[:300]}")
+
+
+def _names_outcomes(detail: Any) -> bool:
+    if isinstance(detail, str):
+        return "outcome" in detail.lower()
+    return isinstance(detail, list) and any(
+        isinstance(item, Mapping) and isinstance(item.get("loc"), list) and "outcomes" in item["loc"]
+        for item in detail
+    )
 
 
 def _triggered_outcomes_from_json(item: Mapping[str, Any]) -> tuple[str, ...] | None:
@@ -222,14 +220,14 @@ def _block_results(
     review: ReviewLevel | None,
     outcomes_sent: bool = False,
 ) -> list[BlockResult]:
+    if outcomes_sent and not is_v2_response(body):
+        raise OutcomesCompatibilityError("the deployment answered with a version 1 response")
     _require_review_acknowledgement(body, review)
     if is_v2_response(body):
         results, response_modes = body["results"], repeat(None)
     else:
         response_modes = [item.get("mode") for item in v1_items(body)]
         results = adapt_v1_response(body)["results"]
-        if outcomes_sent:
-            raise OutcomesCompatibilityError("the deployment answered with a version 1 response")
     if not isinstance(results, list):
         raise ValueError("Firewall: backend response 'results' must be a list")
     if outcomes_sent and any(
@@ -538,7 +536,7 @@ def _new_classify_event(
     )
 
 
-class Firewall:
+class Firewall(OutcomeLayers):
     """Client for the Silmaril Firewall classify API."""
 
     def __init__(
@@ -582,14 +580,6 @@ class Firewall:
         self._route = ClassifyRoute.from_api_url(api_url)
         self._outcomes = snapshot_outcomes(outcomes)
         merge_outcomes(self._outcomes)
-
-    def _rules(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> Rules:
-        """The outcome rules for one call: the client's, then each later layer's, for its hook."""
-        return rules_for(merge_outcomes(self._outcomes, *layers), hook)
-
-    def _outcomes_hash(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> str | None:
-        """Identify the rules a check with this hook is enforced under, for remembered verdicts."""
-        return outcomes_hash(self._rules(hook, *layers))
 
     def classify(
         self,
@@ -685,7 +675,6 @@ class Firewall:
                 hook=normalize_hook_label(hook) if hook is not None else None,
                 tool_name=tool_name,
                 metadata=metadata,
-                _respond=_as_result,
             ),
             proceed,
         )
@@ -711,7 +700,8 @@ class Firewall:
         A ``None`` entry in ``hooks`` uses the API default for that item.
         """
         warnings.warn(_BATCH_DEPRECATION, DeprecationWarning, stacklevel=2)
-        if any(wire_outcomes(self._rules(hook)) is not None for hook in (hooks or [None])):
+        sent_hooks = list(hooks) if hooks is not None else None
+        if any(wire_outcomes(self._rules(hook)) is not None for hook in (sent_hooks or [None])):
             raise OutcomesCompatibilityError(
                 "classify_batch() cannot send custom outcomes; send one classify() per input"
             )
@@ -720,7 +710,6 @@ class Firewall:
         requested_review = self._effective_review(review)
         # Observers can mutate the caller's inputs while we report the results.
         sent_texts = list(texts)
-        sent_hooks = list(hooks) if hooks is not None else None
         sent_tool_names = list(tool_names) if tool_names is not None else None
         results = self._classify_batch_raw(
             sent_texts,
@@ -856,16 +845,8 @@ class Firewall:
         Raises `OutcomesCompatibilityError` once when a background check's
         custom outcomes were not evaluated.
         """
-        unevaluated = self._pending.unevaluated
-        unevaluated.enter()
-        completed = False
-        try:
+        with self._pending.unevaluated.flushing():
             self._pending.drain()
-            completed = True
-        finally:
-            error = unevaluated.leave(completed=completed)
-        if error is not None:
-            raise error
 
     def as_langchain_handler(self, **options: Any) -> Any:
         """Create a synchronous LangChain callback handler."""
@@ -958,8 +939,6 @@ class Firewall:
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
         outcomes_sent = "outcomes" in payload
-        if outcomes_sent and self._route.legacy:
-            raise OutcomesCompatibilityError("the deployment serves version 1 only")
         decode = partial(
             _block_results,
             expected_length=expected_length,
@@ -968,24 +947,18 @@ class Firewall:
             outcomes_sent=outcomes_sent,
         )
         body = json.dumps(payload)
-        version1 = json.dumps(_version1_payload(payload)) if outcomes_sent else body
-        unserved: SilmarilApiError | None = None
-        if not self._route.legacy:
+        if outcomes_sent or not self._route.legacy:
             try:
                 return decode(self._post_json(self._route.v2_url, body))
             except SilmarilApiError as error:
                 if not is_fallback_status(error.status):
                     raise
-                unserved = error
-        results = _block_results(
-            self._post_json(self._route.v1_url, version1),
-            expected_length=expected_length,
-            mode=mode,
-            review=review,
-        )
+                if outcomes_sent:
+                    raise OutcomesCompatibilityError(
+                        f"version 2 of the classify API answered HTTP {error.status}"
+                    ) from error
+        results = decode(self._post_json(self._route.v1_url, body))
         self._route.legacy = True
-        if outcomes_sent:
-            raise OutcomesCompatibilityError("the deployment serves version 1 only") from unserved
         return results
 
     def _post_json(self, url: str, body: str) -> Any:

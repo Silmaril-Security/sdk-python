@@ -140,7 +140,8 @@ response is adapted to the same `BlockResult`, with `confidence` and
 `severity` set to `None` because version 1 does not carry them. An adapted
 result never allows what version 1 blocked. The client
 remembers a successful fallback and sends later calls straight to `/classify`
-for the rest of its lifetime. A successful response without a `results` key is
+for the rest of its lifetime. A call that sends custom outcomes never falls
+back; see [Deployments that do not evaluate custom outcomes](#deployments-that-do-not-evaluate-custom-outcomes). A successful response without a `results` key is
 a version 1 response whichever path returned it, because an intermediary can
 route `/v2/classify` to the version 1 handler: the SDK adapts it the same way
 instead of rejecting it, and keeps calling `/v2/classify`. Every other status
@@ -363,8 +364,8 @@ Outcome taxonomy. `outcome` is `None` on an allow:
 ## Custom Outcomes
 
 A custom outcome is a rule you write in a sentence. The Firewall evaluates it
-beside the built-in security outcomes and reports every outcome that triggered
-in `result.outcomes`.
+beside the built-in outcomes of the model it serves and reports every outcome
+that triggered in `result.outcomes`.
 
 ```python
 def review_export(ctx, call_next):
@@ -393,12 +394,14 @@ fw = Firewall(
 ```
 
 - A rule is a prompt string, or a dict of `prompt`, `hooks` and `handler`. A
-  slug matches `^[a-z][a-z0-9_]{0,63}$` and is not a reserved name. A built-in
-  security outcome takes `hooks` and `handler`, and no prompt.
+  slug matches `^[a-z][a-z0-9_]{0,63}$`. A rule without a prompt handles the
+  built-in outcome of its slug and needs a handler. Which outcomes are built in
+  is up to the deployment, which refuses a custom slug that clashes with one.
 - Rules can be set on the client, on a LangChain handler or the Deep Agents
   middleware (`outcomes=`), and on one `classify()` or `protect()` call. Later
-  layers add rules; a repeated slug replaces the earlier rule in place. A rule
-  that names `hooks`, a non-empty list of `HookLabel` values, applies and is
+  layers add rules; a repeated slug replaces the earlier rule in place, except
+  that a later rule cannot drop the prompt of a custom outcome. A rule that
+  names `hooks`, a non-empty list of `HookLabel` values, applies and is
   sent only on calls with one of those hooks.
 - Only `{slug: prompt}` is sent to the Firewall. Hooks and handlers stay in
   your process.
@@ -407,9 +410,10 @@ fw = Firewall(
 
 ### Handlers
 
-In Block mode each triggered outcome's handler runs, built-in security outcomes
-first and then custom outcomes in the order you declared them. A rule without a
-handler blocks. A handler chooses one of three things:
+In Block mode a triggered outcome without a handler, declared or not (such as
+a built-in outcome without a rule or a tenant default), blocks before any
+handler runs. Otherwise each triggered outcome's handler runs: rules without a
+prompt first, then custom outcomes, each in the order you declared them. A handler chooses one of three things:
 
 - `return call_next()` continues to the next triggered outcome and finally to
   the protected call. A handler that calls `call_next()` and returns nothing
@@ -427,10 +431,12 @@ handler blocks. A handler chooses one of three things:
   standing, so a handler that only logs or audits still blocks.
 
 In parallel mode an adapter queues only the classification and its
-`on_classify` report. Handlers run outside the client's queue, so a handler
-that waits on a person or calls the client again does not hold a slot other
-checks need; `flush()` does not wait for them, and the run they belong to
-joins them at its next boundary.
+`on_classify` report. Handlers run outside the client's queue, the synchronous
+client's on outcome threads it reuses and adds while every one is busy, so a
+handler that waits on a person or calls the client again never holds a slot
+other checks need. `flush()` does not wait for them, and the run they belong to
+joins them at its next boundary. A run that fails cancels the handlers it has
+not joined; a synchronous handler already running finishes on its thread.
 
 In `AsyncFirewall.protect()`, a failure of the operation ends the call at once
 while the verdict is pending. Once the verdict has arrived, the failure reaches
@@ -466,9 +472,11 @@ What a reply becomes:
 
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK raises `OutcomesCompatibilityError`
-instead of treating the answer as a pass. A deployment that serves only version
-1 of the classify API is never sent the outcomes. Fail-open adapters propagate
-the error, and when the check ran in the background `flush()` raises it for
+instead of treating the answer as a pass. A 422 refuses them when its `detail`
+names them, in its text or in a validation error's `loc`. A call with custom
+outcomes is never sent to version 1 of the classify API: when version 2 answers
+HTTP 403, 404, or 405, the error carries that response as its cause, and the
+next call tries version 2 again. Fail-open adapters propagate the error, and when the check ran in the background `flush()` raises it for
 every caller waiting at that moment; the next flush starts clean.
 
 ## Backend Decisions
@@ -685,7 +693,7 @@ event for that conversation.
 - `BatchFirewallBlockedException`: raised by `classify_batch()` when one or more items are blocked under effective Block mode. Carries `blocked` (index, text, hook, tool name, and result for each blocked item) and `results` (the full batch).
 - `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
-- `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them. Fail-open adapters propagate it.
+- `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them or refused them. Fail-open adapters propagate it.
 - `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; and when a handler answers a protected tool's tool call with a `Command`.
 
 `PromptBlockedException` and `BatchPromptBlockedException` remain deprecated

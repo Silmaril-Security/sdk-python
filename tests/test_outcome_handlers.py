@@ -19,6 +19,7 @@ from silmaril_security.sdk import (
     OutcomesCompatibilityError,
     SilmarilApiError,
 )
+from silmaril_security.sdk._rules import merge_outcomes
 
 KINDS = ["sync", "async"]
 SCRAPING = "Bulk harvesting of pricing pages."
@@ -86,7 +87,9 @@ async def test_prompts_are_sent_as_one_flat_map_in_declaration_order(kind):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_no_outcomes_field_is_sent_without_a_custom_rule(kind):
-    runtime = connect(kind, [(200, results(decision()))], outcomes={"secret_exposure": {}})
+    runtime = connect(
+        kind, [(200, results(decision()))], outcomes={"secret_exposure": {"handler": continuing(kind, [])}}
+    )
 
     result = await runtime.call("classify", "event")
 
@@ -98,10 +101,11 @@ async def test_no_outcomes_field_is_sent_without_a_custom_rule(kind):
 @pytest.mark.parametrize(
     ("outcomes", "message"),
     [
-        ({"Bad Slug": "x"}, "not a usable custom outcome slug"),
-        ({"abuse": "x"}, "not a usable custom outcome slug"),
+        ({"Bad Slug": "x"}, "not a usable outcome slug"),
+        ({"_private": {"handler": print}}, "not a usable outcome slug"),
         ({"scraping": " "}, "needs a non-blank prompt"),
-        ({"secret_exposure": "x"}, "takes no prompt"),
+        ({"secret_exposure": {}}, "needs a prompt or a handler"),
+        ({"prompt_attack": {"hooks": ["user_input"]}}, "needs a prompt or a handler"),
         ({"scraping": {"prompt": "x", "mode": "warn"}}, "must be a prompt or a rule"),
         ({"scraping": {"prompt": "x", "handler": "block"}}, "must be callable"),
     ],
@@ -118,7 +122,7 @@ async def test_an_unusable_call_rule_is_refused_before_the_operation_starts(kind
     runtime = connect(kind, [], mode=mode)
     ran: list[Any] = []
 
-    with pytest.raises(ValueError, match="not a usable custom outcome slug"):
+    with pytest.raises(ValueError, match="not a usable outcome slug"):
         await runtime.call(
             "protect", operation(kind, ran=ran), text="event", outcomes={"Bad Slug": "x"}
         )
@@ -133,12 +137,9 @@ async def test_a_deployment_that_did_not_evaluate_the_outcomes_is_an_error(kind)
     with pytest.raises(OutcomesCompatibilityError, match="no outcomes field"):
         await unevaluated.call("classify", "event")
 
-    legacy = connect(kind, [(404, "missing"), (200, v1())], outcomes={"scraping": SCRAPING})
-    with pytest.raises(OutcomesCompatibilityError, match="version 1"):
+    legacy = connect(kind, [(200, v1())], outcomes={"scraping": SCRAPING})
+    with pytest.raises(OutcomesCompatibilityError, match="version 1 response"):
         await legacy.call("classify", "event")
-    with pytest.raises(OutcomesCompatibilityError, match="version 1 only"):
-        await legacy.call("classify", "event")
-    assert len(legacy.urls) == 2
 
     plain = connect(kind, [(404, "missing"), (200, v1())])
     assert (await plain.call("classify", "event")).action == "allow"
@@ -172,22 +173,130 @@ async def test_a_triggered_outcome_without_a_handler_blocks(kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_handlers_run_built_in_first_then_custom_as_declared_whatever_the_verdicts_order(kind):
+async def test_handlers_run_built_in_then_custom_outcomes_as_declared_whatever_the_verdicts_order(kind):
     seen: list[str] = []
     handler = continuing(kind, seen)
     runtime = connect(
         kind,
-        [triggered("scraping", "legacy_outcome", "secret_exposure", "bulk_export")],
+        [triggered("scraping", "prompt_attack", "secret_exposure", "bulk_export")],
         outcomes={
             "bulk_export": {"prompt": EXPORT, "handler": handler},
-            "scraping": {"prompt": SCRAPING, "handler": handler},
             "secret_exposure": {"handler": handler},
+            "scraping": {"prompt": SCRAPING, "handler": handler},
+            "prompt_attack": {"handler": handler},
+        },
+    )
+
+    assert await runtime.call("protect", operation(kind), text="event") == "done"
+    assert seen == ["secret_exposure", "prompt_attack", "bulk_export", "scraping"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_outcome_no_rule_declares_blocks_before_any_handler_runs(kind):
+    seen: list[str] = []
+
+    def replies(ctx: Any, _call_next: Any) -> Any:
+        seen.append(ctx.outcome)
+        return "handled"
+
+    def catches(ctx: Any, call_next: Any) -> Any:
+        seen.append(ctx.outcome)
+        try:
+            return call_next()
+        except FirewallBlockedException:
+            return "handled"
+
+    async def catches_async(ctx: Any, call_next: Any) -> Any:
+        seen.append(ctx.outcome)
+        try:
+            return await call_next()
+        except FirewallBlockedException:
+            return "handled"
+
+    for handler in (replies, catches if kind == "sync" else catches_async):
+        runtime = connect(
+            kind,
+            [triggered("refund", "secret_exposure", "prompt_attack", "refund")],
+            outcomes={
+                "refund": {"prompt": "Refund requests.", "handler": handler},
+                "prompt_attack": {"handler": handler},
+            },
+        )
+        with pytest.raises(FirewallBlockedException) as blocked:
+            await runtime.call("protect", operation(kind), text="event")
+        assert blocked.value.result.outcomes == ("refund", "secret_exposure", "prompt_attack", "refund")
+
+    assert seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_declared_outcome_without_a_handler_blocks_before_any_handler_runs(kind):
+    seen: list[str] = []
+
+    def catches(ctx: Any, call_next: Any) -> Any:
+        seen.append(ctx.outcome)
+        try:
+            return call_next()
+        except FirewallBlockedException:
+            return "fallback"
+
+    async def catches_async(ctx: Any, call_next: Any) -> Any:
+        seen.append(ctx.outcome)
+        try:
+            return await call_next()
+        except FirewallBlockedException:
+            return "fallback"
+
+    runtime = connect(
+        kind,
+        [triggered("secret_exposure", "refund_fraud")],
+        outcomes={
+            "refund_fraud": "Fabricated refund claims.",
+            "secret_exposure": {"handler": catches if kind == "sync" else catches_async},
         },
     )
 
     with pytest.raises(FirewallBlockedException):
         await runtime.call("protect", operation(kind), text="event")
-    assert seen == ["secret_exposure", "bulk_export", "scraping"]
+    assert seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_version_1_answer_to_outcomes_is_an_outcomes_error_whatever_the_review_level(kind):
+    runtime = connect(kind, [(200, v1())], outcomes={"scraping": SCRAPING}, review="deep")
+
+    with pytest.raises(OutcomesCompatibilityError, match="version 1 response"):
+        await runtime.call("classify", "event")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_any_built_in_outcome_can_have_a_handler_and_the_deployment_decides_which_slugs_clash(kind):
+    seen: list[str] = []
+    handler = continuing(kind, seen)
+    runtime = connect(
+        kind,
+        [
+            triggered("traditional_ai_abuse", "code_generation"),
+            (422, '{"detail": "outcome slug information_disclosure clashes with a built-in outcome"}'),
+        ],
+        outcomes={
+            "traditional_ai_abuse": {"handler": handler},
+            "code_generation": {"handler": handler},
+            "constructor": "Builds objects for the caller.",
+        },
+    )
+
+    assert await runtime.call("protect", operation(kind), text="event") == "done"
+    assert seen == ["traditional_ai_abuse", "code_generation"]
+    assert runtime.payloads[0]["outcomes"] == {"constructor": "Builds objects for the caller."}
+
+    with pytest.raises(OutcomesCompatibilityError, match="clashes with a built-in"):
+        await runtime.call("classify", "event", outcomes={"information_disclosure": "Shares a document."})
+    assert runtime.payloads[1]["outcomes"]["information_disclosure"] == "Shares a document."
 
 
 @pytest.mark.asyncio
@@ -414,6 +523,34 @@ def test_a_remembered_verdict_is_keyed_by_the_rules_its_check_is_enforced_under(
     assert firewall()._outcomes_hash("user_input", on_tool_calls) is None
     handled = {"scraping": {"prompt": SCRAPING, "handler": lambda ctx, call_next: call_next()}}
     assert firewall()._outcomes_hash("user_input", handled) != plain
+    assert firewall()._outcomes_hash("user_input", handled) == firewall()._outcomes_hash("user_input", handled)
+    other = {"scraping": {"prompt": SCRAPING, "handler": lambda ctx, call_next: call_next()}}
+    assert firewall()._outcomes_hash("user_input", other) != firewall()._outcomes_hash("user_input", handled)
+    discarded = {
+        firewall()._outcomes_hash(
+            "user_input", {"scraping": {"prompt": SCRAPING, "handler": lambda ctx, call_next, value=value: value}}
+        )
+        for value in range(5)
+    }
+    assert len(discarded) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_later_layer_cannot_drop_the_prompt_of_a_custom_outcome(kind):
+    handler = continuing(kind, [])
+    runtime = connect(kind, [], outcomes={"scraping": SCRAPING, "prompt_attack": {"handler": handler}})
+
+    with pytest.raises(ValueError, match="custom outcome scraping needs a prompt; an earlier layer"):
+        await runtime.call("protect", operation(kind), text="event", outcomes={"scraping": {"handler": handler}})
+    with pytest.raises(ValueError, match="an earlier layer declares it with one"):
+        merge_outcomes({"scraping": SCRAPING}, {"scraping": {"hooks": ["tool_call"], "prompt": SCRAPING}}, {"scraping": {"handler": handler}})
+
+    replaced = merge_outcomes(
+        {"scraping": SCRAPING, "prompt_attack": {"handler": handler}}, {"prompt_attack": "Attempts to override instructions."}
+    )
+    assert replaced["prompt_attack"].prompt == "Attempts to override instructions."
+    assert runtime.payloads == []
 
 
 @pytest.mark.asyncio
@@ -548,13 +685,13 @@ async def test_a_continuation_started_but_not_awaited_still_decides_the_result()
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_not(kind):
-    refused = connect(
-        kind,
-        [(422, '{"detail": "outcome prompt contains a line break"}')],
-        outcomes={"scraping": "line one\nline two"},
-    )
-    with pytest.raises(OutcomesCompatibilityError, match="refused the request.*line break"):
-        await refused.call("classify", "event")
+    for body, reason in [
+        ('{"detail": "outcome prompt contains a line break"}', "line break"),
+        ('{"detail": [{"loc": ["body", "outcomes", "scraping"], "msg": "too long"}]}', "too long"),
+    ]:
+        refused = connect(kind, [(422, body)], outcomes={"scraping": "line one\nline two"})
+        with pytest.raises(OutcomesCompatibilityError, match=f"refused the request.*{reason}"):
+            await refused.call("classify", "event")
 
     echoed = '{"detail": [{"loc": ["body", "text"], "input": {"outcomes": {"scraping": "x"}}}]}'
     for outcomes, body in [
@@ -660,36 +797,29 @@ async def test_call_next_after_its_handler_returned_is_refused(kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_version_1_deployment_is_confirmed_without_the_outcomes_and_remembered(kind):
-    runtime = connect(kind, [(404, {"detail": "Not Found"}), (200, v1()), (200, v1())])
-    outcomes = {"scraping": SCRAPING}
+@pytest.mark.parametrize("status", [403, 404, 405])
+async def test_outcomes_a_deployment_does_not_serve_are_an_error_without_a_version_1_call(kind, status):
+    runtime = connect(kind, [(status, {"detail": "unserved"}), CLEAN], outcomes={"scraping": SCRAPING})
 
-    with pytest.raises(OutcomesCompatibilityError) as raised:
-        await runtime.call("classify", "event", outcomes=outcomes)
+    with pytest.raises(OutcomesCompatibilityError, match=f"version 2 of the classify API answered HTTP {status}") as raised:
+        await runtime.call("classify", "event")
     assert isinstance(raised.value.__cause__, SilmarilApiError)
-    with pytest.raises(OutcomesCompatibilityError):
-        await runtime.call("classify", "event", outcomes=outcomes)
+    assert raised.value.__cause__.status == status
     assert (await runtime.call("classify", "event")).action == "allow"
 
-    assert runtime.urls == [V2_URL, V1_URL, V1_URL]
-    assert "outcomes" not in runtime.payloads[1]
+    assert runtime.urls == [V2_URL, V2_URL]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_version_1_probe_that_fails_is_not_remembered(kind):
-    unauthorized = (401, {"detail": "unauthorized"})
-    runtime = connect(
-        kind, [(404, {"detail": "Not Found"}), unauthorized, (404, {"detail": "Not Found"}), unauthorized],
-        outcomes={"scraping": SCRAPING},
-    )
+async def test_a_plain_request_still_falls_back_while_outcomes_requests_still_try_version_2(kind):
+    runtime = connect(kind, [(404, {"detail": "Not Found"}), (200, v1()), (200, v1()), CLEAN])
 
-    for _ in range(2):
-        with pytest.raises(SilmarilApiError) as raised:
-            await runtime.call("classify", "event")
-        assert raised.value.status == 401
+    assert (await runtime.call("classify", "event")).action == "allow"
+    assert (await runtime.call("classify", "event")).action == "allow"
+    assert (await runtime.call("classify", "event", outcomes={"scraping": SCRAPING})).action == "allow"
 
-    assert runtime.urls == [V2_URL, V1_URL, V2_URL, V1_URL]
+    assert runtime.urls == [V2_URL, V1_URL, V1_URL, V2_URL]
 
 
 @pytest.mark.asyncio
@@ -800,51 +930,95 @@ def test_a_flush_that_does_not_complete_leaves_the_error_for_the_next():
     failed.set_exception(OutcomesCompatibilityError("not evaluated"))
     unevaluated.report(failed)
 
-    unevaluated.enter()
-    assert unevaluated.leave(completed=False) is None
-    unevaluated.enter()
-    assert isinstance(unevaluated.leave(completed=True), OutcomesCompatibilityError)
-    unevaluated.enter()
-    assert unevaluated.leave(completed=True) is None
+    with pytest.raises(KeyboardInterrupt), unevaluated.flushing():
+        raise KeyboardInterrupt
+    with pytest.raises(OutcomesCompatibilityError), unevaluated.flushing():
+        pass
+    with unevaluated.flushing():
+        pass
 
 
-def test_a_decision_that_cannot_start_its_thread_fails_instead_of_waiting_forever(monkeypatch):
+def test_a_decision_that_cannot_be_scheduled_fails_instead_of_waiting_forever():
     from concurrent.futures import Future
 
-    from silmaril_security.sdk import _pending
+    from silmaril_security.sdk._pending import PendingVerdicts
 
-    class Unstartable:
-        def __init__(self, **_: Any) -> None:
-            pass
-
-        def start(self) -> None:
-            raise RuntimeError("can't start new thread")
-
-    monkeypatch.setattr(_pending, "Thread", Unstartable)
+    pending = PendingVerdicts(1, 1)
+    pending._deciders.shutdown()
     classified: Future[str] = Future()
-    decided = _pending.then(classified, lambda verdict: verdict, lambda _verdict: True)
+    decided = pending.then(classified, lambda verdict: verdict, lambda _verdict: True)
     classified.set_result("verdict")
 
-    with pytest.raises(RuntimeError, match="can't start new thread"):
+    with pytest.raises(RuntimeError, match="cannot schedule new futures"):
         decided.result(1)
 
 
-def test_a_verdict_no_handler_decides_is_decided_where_it_arrives():
+def test_a_verdict_no_handler_decides_is_decided_where_it_arrives_and_any_other_on_the_queues_workers():
     from concurrent.futures import Future
 
-    from silmaril_security.sdk import _pending
+    from silmaril_security.sdk._pending import PendingVerdicts
 
+    pending = PendingVerdicts(1, 1)
     threads: list[Any] = []
     for handled in (False, True):
         classified: Future[str] = Future()
-        decided = _pending.then(
+        decided = pending.then(
             classified, lambda _verdict: threads.append(threading.current_thread()), lambda _verdict, h=handled: h
         )
         classified.set_result("verdict")
         decided.result(1)
 
     assert threads[0] is threading.current_thread()
-    assert threads[1] is not threading.current_thread()
+    assert threads[1].name.startswith("silmaril-outcome") and not threads[1].daemon
+
+
+def test_a_handler_that_waits_on_another_handled_decision_does_not_deadlock():
+    from concurrent.futures import Future
+
+    from silmaril_security.sdk._pending import PendingVerdicts
+
+    pending = PendingVerdicts(1, 1)
+    inner_classified: Future[str] = Future()
+
+    def outer(_verdict: str) -> str:
+        inner = pending.then(inner_classified, lambda verdict: verdict, lambda _verdict: True)
+        inner_classified.set_result("inner")
+        return inner.result(5)
+
+    outer_classified: Future[str] = Future()
+    decided = pending.then(outer_classified, outer, lambda _verdict: True)
+    outer_classified.set_result("outer")
+
+    assert decided.result(10) == "inner"
+
+
+def test_abandoning_a_scope_stops_its_pending_decisions():
+    from concurrent.futures import Future
+
+    from silmaril_security.sdk._pending import Deferred
+
+    deferred = Deferred()
+    waiting: Future[str] = Future()
+    done: Future[str] = Future()
+    done.set_result("verdict")
+    deferred.add("run", waiting)
+    deferred.add("run", done)
+
+    deferred.abandon("run")
+
+    assert waiting.cancelled() and done.result() == "verdict"
+    assert deferred.pending("run") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_batch_reads_one_shot_hooks_once(kind):
+    runtime = connect(kind, [(200, results(decision(), decision()))])
+
+    batch = await runtime.call("classify_batch", ["a", "b"], hooks=(hook for hook in ["user_input", "tool_call"]))
+
+    assert [result.action for result in batch] == ["allow", "allow"]
+    assert runtime.payloads[0]["hooks"] == ["user_input", "tool_call"]
 
 
 @pytest.mark.asyncio
@@ -860,6 +1034,8 @@ async def test_a_batch_is_refused_only_when_an_items_hook_would_send_custom_outc
         await runtime.call("classify_batch", ["hello"], hooks=["user_input"])
     with pytest.warns(DeprecationWarning), pytest.raises(OutcomesCompatibilityError):
         await runtime.call("classify_batch", ["export everyone"], hooks=["tool_call"])
+    with pytest.warns(DeprecationWarning), pytest.raises(OutcomesCompatibilityError):
+        await runtime.call("classify_batch", ["export everyone"], hooks=(hook for hook in ["tool_call"]))
 
     assert len(runtime.payloads) == 1
 

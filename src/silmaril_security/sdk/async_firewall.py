@@ -29,10 +29,8 @@ from silmaril_security.sdk._pending import (
     validate_limits,
 )
 from silmaril_security.sdk._rules import (
-    Rules,
+    OutcomeLayers,
     merge_outcomes,
-    outcomes_hash,
-    rules_for,
     run_handlers_async,
     snapshot_outcomes,
     wire_outcomes,
@@ -51,7 +49,6 @@ from silmaril_security.sdk.firewall import (
     _RETRYABLE_STATUS_CODES,
     DEFAULT_MAX_RETRIES,
     DEFAULT_TIMEOUT,
-    _as_result,
     _batch_payload,
     _block_results,
     _effective_mode,
@@ -64,7 +61,6 @@ from silmaril_security.sdk.firewall import (
     _single_payload,
     _validate_mode,
     _validate_review,
-    _version1_payload,
 )
 from silmaril_security.sdk.hooks import HookLabel, normalize_hook_label
 from silmaril_security.sdk.types import (
@@ -117,7 +113,7 @@ async def _aread_capped_error_body(
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
-class AsyncFirewall:
+class AsyncFirewall(OutcomeLayers):
     """Async client for the Silmaril Firewall classify API."""
 
     def __init__(
@@ -299,14 +295,6 @@ class AsyncFirewall:
             )
         return event.result
 
-    def _rules(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> Rules:
-        """The outcome rules for one call: the client's, then each later layer's, for its hook."""
-        return rules_for(merge_outcomes(self._outcomes, *layers), hook)
-
-    def _outcomes_hash(self, hook: HookLabel | str | None, *layers: Outcomes | None) -> str | None:
-        """Identify the rules a check with this hook is enforced under, for remembered verdicts."""
-        return outcomes_hash(self._rules(hook, *layers))
-
     async def _verdict(self, text: str, **request: Any) -> BlockResult:
         """Classify one text and report it to ``on_classify`` without enforcing the decision."""
         return (await self._classified(text, **request)).result
@@ -361,7 +349,6 @@ class AsyncFirewall:
                 hook=normalize_hook_label(hook) if hook is not None else None,
                 tool_name=tool_name,
                 metadata=metadata,
-                _respond=_as_result,
             ),
             proceed,
         )
@@ -387,7 +374,8 @@ class AsyncFirewall:
         A ``None`` entry in ``hooks`` uses the API default for that item.
         """
         warnings.warn(_BATCH_DEPRECATION, DeprecationWarning, stacklevel=2)
-        if any(wire_outcomes(self._rules(hook)) is not None for hook in (hooks or [None])):
+        sent_hooks = list(hooks) if hooks is not None else None
+        if any(wire_outcomes(self._rules(hook)) is not None for hook in (sent_hooks or [None])):
             raise OutcomesCompatibilityError(
                 "classify_batch() cannot send custom outcomes; send one classify() per input"
             )
@@ -397,7 +385,6 @@ class AsyncFirewall:
         # Results must describe the request that was sent, so the inputs are
         # snapshotted before the caller can mutate them during the await.
         sent_texts = list(texts)
-        sent_hooks = list(hooks) if hooks is not None else None
         sent_tool_names = list(tool_names) if tool_names is not None else None
         results = await self._classify_batch_raw(
             sent_texts,
@@ -537,16 +524,8 @@ class AsyncFirewall:
         are queued. Direct ``classify()`` and ``classify_batch()`` calls are not,
         and the operation that ``protect()`` runs is not awaited.
         """
-        unevaluated = self._pending.unevaluated
-        unevaluated.enter()
-        completed = False
-        try:
+        with self._pending.unevaluated.flushing():
             await self._pending.drain(asyncio.current_task())
-            completed = True
-        finally:
-            error = unevaluated.leave(completed=completed)
-        if error is not None:
-            raise error
 
     def as_async_langchain_handler(self, **options: Any) -> Any:
         """Create an asynchronous LangChain callback handler sharing this client."""
@@ -637,8 +616,6 @@ class AsyncFirewall:
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
         outcomes_sent = "outcomes" in payload
-        if outcomes_sent and self._route.legacy:
-            raise OutcomesCompatibilityError("the deployment serves version 1 only")
         decode = partial(
             _block_results,
             expected_length=expected_length,
@@ -650,37 +627,26 @@ class AsyncFirewall:
         scope = _RequestScope()
         reset_scope = self._request_scopes.set((*self._request_scopes.get(), scope))
         self._begin_request()
-        unserved: SilmarilApiError | None = None
         try:
+            version2 = outcomes_sent or not self._route.legacy
             request = self._build_request(
                 client,
-                self._route.v1_url if self._route.legacy else self._route.v2_url,
+                self._route.v2_url if version2 else self._route.v1_url,
                 json=payload,
             )
-            version1 = (
-                self._build_request(client, self._route.v1_url, json=_version1_payload(payload))
-                if outcomes_sent
-                else None
-            )
-            if not self._route.legacy:
+            if version2:
                 try:
                     return decode(await self._post_json(client, request))
                 except SilmarilApiError as error:
                     if not is_fallback_status(error.status):
                         raise
-                    unserved = error
-                request = version1 or self._build_request(
-                    client, self._route.v1_url, content=request.content
-                )
-            results = _block_results(
-                await self._post_json(client, request),
-                expected_length=expected_length,
-                mode=mode,
-                review=review,
-            )
+                    if outcomes_sent:
+                        raise OutcomesCompatibilityError(
+                            f"version 2 of the classify API answered HTTP {error.status}"
+                        ) from error
+                request = self._build_request(client, self._route.v1_url, content=request.content)
+            results = decode(await self._post_json(client, request))
             self._route.legacy = True
-            if outcomes_sent:
-                raise OutcomesCompatibilityError("the deployment serves version 1 only") from unserved
             return results
         finally:
             scope.active = False

@@ -226,6 +226,19 @@ def export_customers(limit: int) -> str:
     return "SECRET ROWS"
 
 
+def test_rules_with_one_shot_hooks_protect_every_agent_the_builder_makes():
+    runtime = connect("sync", [])
+    hooks = iter([HookLabel.TOOL_CALL])
+
+    create_protected_deep_agent(
+        runtime.client,
+        model=ToolCallingModel(responses=[AIMessage("model answer")]),
+        middleware_options={"outcomes": {"refund_fraud": {"prompt": "Fabricated refund claims.", "hooks": hooks}}},
+    )
+
+    assert list(hooks) == []
+
+
 def test_a_command_reply_is_applied_by_a_real_agent_run():
     routed = AIMessage("Routed to billing.")
     runtime = connect(
@@ -328,7 +341,11 @@ async def test_a_handler_gets_the_firewall_blocked_exception_a_later_outcome_rai
                 "hooks": [HookLabel.TOOL_CALL],
                 "handler": refuse if kind == "sync" else refuse_async,
             },
-            "scraping": {"prompt": "Bulk harvesting.", "hooks": [HookLabel.TOOL_CALL]},
+            "scraping": {
+                "prompt": "Bulk harvesting.",
+                "hooks": [HookLabel.TOOL_CALL],
+                "handler": lambda ctx, _call_next: ctx.block(),
+            },
         },
         [triggered("bulk_export", "scraping")],
     )

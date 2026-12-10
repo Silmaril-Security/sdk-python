@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, TypedDict
 
+from silmaril_security.sdk.exceptions import FirewallBlockedException
 from silmaril_security.sdk.hooks import HookLabel
 from silmaril_security.sdk.outcomes import HarmfulOutcomeValue
 
@@ -84,8 +85,6 @@ class OutcomeContext:
 
     def block(self) -> NoReturn:
         """Raise the `FirewallBlockedException` a rule without a handler raises."""
-        from silmaril_security.sdk.exceptions import FirewallBlockedException
-
         if self._block is not None:
             self._block()
         raise FirewallBlockedException(
@@ -98,17 +97,11 @@ class OutcomeContext:
     def respond(self, content: Any) -> Any:
         """The reply that replaces the protected call's result.
 
-        An adapter's native reply or tool denial, or the content itself in
-        ``protect()``. A bare LangChain callback handler cannot reply, so there
-        it blocks.
+        An adapter's native reply or tool denial, and elsewhere, as in
+        ``protect()``, the content itself. A bare LangChain callback handler
+        cannot reply, so there it blocks.
         """
-        from silmaril_security.sdk.exceptions import FirewallMiddlewareError
-
-        if self._respond is None:
-            raise FirewallMiddlewareError(
-                "ctx.respond() is available only in framework adapters that can replace a result"
-            )
-        return self._respond(content)
+        return content if self._respond is None else self._respond(content)
 
 
 OutcomeHandler = Callable[[OutcomeContext, Callable[..., Any]], Any]
@@ -122,7 +115,7 @@ reaches the caller unchanged. `AsyncFirewall` accepts ``async def`` handlers.
 
 class OutcomeRule(TypedDict, total=False):
     prompt: str
-    """What the outcome means. Required for a custom outcome; not allowed on a built-in one."""
+    """What a custom outcome means. A rule without one handles the built-in outcome of its slug."""
     hooks: Iterable[HookLabel | str]
     """Limits the rule to calls with one of these hooks."""
     handler: OutcomeHandler

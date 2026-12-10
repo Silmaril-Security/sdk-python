@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+import sys
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from threading import Lock, Thread, local
+from threading import Lock, local
 from typing import Any, TypeVar
 
 from silmaril_security.sdk.exceptions import OutcomesCompatibilityError
@@ -59,44 +61,6 @@ def release_slot() -> None:
         release()
 
 
-def then(
-    classified: Future[_Verdict],
-    decide: Callable[[_Verdict], _Result],
-    handled: Callable[[_Verdict], bool],
-) -> Future[_Result]:
-    """A queued classification's decision, made once the verdict arrives.
-
-    A verdict whose outcome handlers will run is decided on its own thread,
-    because a handler may wait on a person or call the client again and must
-    not hold one of the queue's workers. Any other is decided where it arrives.
-    """
-    decided: Future[_Result] = Future()
-    context = copy_context()
-
-    def run(done: Future[_Verdict]) -> None:
-        if not decided.set_running_or_notify_cancel():
-            return
-        try:
-            decided.set_result(context.run(decide, done.result()))
-        except BaseException as error:
-            decided.set_exception(error)
-
-    def start(done: Future[_Verdict]) -> None:
-        try:
-            if not done.cancelled() and done.exception() is None and handled(done.result()):
-                Thread(target=run, args=(done,), daemon=True).start()
-                return
-        except BaseException as error:
-            if decided.set_running_or_notify_cancel():
-                decided.set_exception(error)
-            return
-        run(done)
-
-    classified.add_done_callback(start)
-    decided.add_done_callback(lambda done: done.cancelled() and classified.cancel())
-    return decided
-
-
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
     if not done.cancelled() and done.exception() is not None:
         LOG.warning("background classification failed", exc_info=done.exception())
@@ -120,18 +84,23 @@ class _Unevaluated:
             with self._lock:
                 self._error = self._error or done.exception()
 
-    def enter(self) -> None:
+    @contextmanager
+    def flushing(self) -> Iterator[None]:
+        """Raise the error once the flush inside completes; one that does not leaves it for the next."""
         with self._lock:
             self._waiting += 1
-
-    def leave(self, *, completed: bool) -> OutcomesCompatibilityError | None:
-        """The error to raise for a flush that completed; one that did not leaves it for the next."""
-        with self._lock:
-            error = self._error
-            self._waiting -= 1
-            if completed and not self._waiting:
-                self._error = None
-        return error if completed else None
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            with self._lock:
+                error = self._error
+                self._waiting -= 1
+                if completed and not self._waiting:
+                    self._error = None
+        if error is not None:
+            raise error
 
 
 def _retrieve(done: asyncio.Future[Any]) -> None:
@@ -185,6 +154,7 @@ class PendingVerdicts:
         self._executor = ThreadPoolExecutor(
             max_workers=max_concurrent, thread_name_prefix="silmaril-classify"
         )
+        self._deciders = ThreadPoolExecutor(max_workers=sys.maxsize, thread_name_prefix="silmaril-outcome")
         self._lock = Lock()
         self._worker = local()
         self._depths = _Depths(max_concurrent, max_queued)
@@ -228,6 +198,45 @@ class PendingVerdicts:
         else:
             previous.add_done_callback(start)
         return pending
+
+    def then(
+        self,
+        classified: Future[_Verdict],
+        decide: Callable[[_Verdict], _Result],
+        handled: Callable[[_Verdict], bool],
+    ) -> Future[_Result]:
+        """A queued classification's decision, made once the verdict arrives.
+
+        A verdict whose outcome handlers will run is decided on the queue's
+        outcome workers, because a handler may wait on a person or call the
+        client again and must not hold a classification worker. Any other is
+        decided where it arrives.
+        """
+        decided: Future[_Result] = Future()
+        context = copy_context()
+
+        def run(done: Future[_Verdict]) -> None:
+            if not decided.set_running_or_notify_cancel():
+                return
+            try:
+                decided.set_result(context.run(decide, done.result()))
+            except BaseException as error:
+                decided.set_exception(error)
+
+        def start(done: Future[_Verdict]) -> None:
+            try:
+                if not done.cancelled() and done.exception() is None and handled(done.result()):
+                    self._deciders.submit(run, done)
+                    return
+            except BaseException as error:
+                if decided.set_running_or_notify_cancel():
+                    decided.set_exception(error)
+                return
+            run(done)
+
+        classified.add_done_callback(start)
+        decided.add_done_callback(lambda done: done.cancelled() and classified.cancel())
+        return decided
 
     def _run(
         self,
@@ -533,9 +542,11 @@ class Deferred:
             else:
                 self._scopes.pop(scope, None)
 
-    def take(self, scope: str) -> list[Any]:
+    def abandon(self, scope: str) -> None:
         with self._lock:
-            return self._scopes.pop(scope, [])
+            abandoned = self._scopes.pop(scope, [])
+        for pending in abandoned:
+            pending.cancel()
 
     def verdicts(self) -> list[Any]:
         """Every verdict held for any execution."""

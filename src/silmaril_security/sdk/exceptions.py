@@ -10,7 +10,9 @@ from uuid import UUID
 from typing_extensions import deprecated
 
 from silmaril_security.sdk.hooks import HookLabel
-from silmaril_security.sdk.types import BlockedBatchItem, BlockResult, ReviewLevel
+
+if TYPE_CHECKING:
+    from silmaril_security.sdk.types import BlockedBatchItem, BlockResult, ReviewLevel
 
 _MAX_PROMPT_DISPLAY_LEN = 100
 _EVIDENCE_FIELDS = ("action", "source", "confidence", "severity", "outcome")

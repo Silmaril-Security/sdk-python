@@ -16,14 +16,15 @@ from typing import Any, Literal, NamedTuple, cast
 from uuid import uuid4
 from weakref import WeakValueDictionary, ref
 
-from silmaril_security.sdk._pending import _retrieve, conversation_id, race, then
+from silmaril_security.sdk._pending import _retrieve, conversation_id, race
 from silmaril_security.sdk._rules import (
+    CONTINUED,
     Rules,
     merge_outcomes,
     run_handlers,
     run_handlers_async,
+    sent_outcomes,
     snapshot_outcomes,
-    wire_outcomes,
 )
 from silmaril_security.sdk._thread_identity import (
     conversation_metadata,
@@ -102,15 +103,6 @@ class _DefaultBlock(FirewallBlockedException):
     """An outcome is enforced with the middleware's own safe message."""
 
 
-_CONTINUED = object()
-
-
-def _sent(rules: Rules) -> dict[str, Any]:
-    """The custom outcomes to send with a check, as a keyword only when there are any."""
-    outcomes = wire_outcomes(rules)
-    return {} if outcomes is None else {"outcomes": outcomes}
-
-
 def _reply_text(reply: Any) -> str:
     """A reply as text where another message type is needed: a message's own text, anything else as JSON."""
     if isinstance(reply, BaseMessage):
@@ -130,7 +122,7 @@ def _not_a_command(reply: Any) -> None:
 
 def _handled(returned: Any, mode: FirewallMode) -> _Decision:
     """A handler that continues or replies is asked again next time, so neither is remembered."""
-    if returned is _CONTINUED:
+    if returned is CONTINUED:
         return _Decision(False, mode, False)
     if returned is None:
         return _Decision(True, mode)
@@ -305,7 +297,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         return OutcomeContext(
             outcome="", result=result, text=text, hook=hook, tool_name=tool_name,
             tool_input=tool_input, metadata=metadata,
-            _block=block, _respond=lambda content: content,
+            _block=block,
         )
 
     def _checked(
@@ -323,7 +315,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         try:
             result = firewall._classify_raw(
                 text, hook=hook, tool_name=tool_name, metadata=metadata,
-                governance=None, request_id=str(uuid4()), mode=self.mode, **_sent(rules),
+                governance=None, request_id=str(uuid4()), mode=self.mode, **sent_outcomes(rules),
             )
         except (ReviewCompatibilityError, OutcomesCompatibilityError):
             raise
@@ -353,7 +345,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         result, effective_mode, rules = checked
         try:
             returned = run_handlers(
-                rules, self._context(result, text, hook, tool_name, metadata, tool_input), lambda: _CONTINUED
+                rules, self._context(result, text, hook, tool_name, metadata, tool_input), lambda: CONTINUED
             )
         except _DefaultBlock:
             return _Decision(True, effective_mode)
@@ -369,7 +361,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         result, effective_mode, rules = checked
 
         async def continued() -> Any:
-            return _CONTINUED
+            return CONTINUED
 
         try:
             returned = await run_handlers_async(
@@ -419,7 +411,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         try:
             result = await firewall._classify_raw(
                 text, hook=hook, tool_name=tool_name, metadata=metadata,
-                governance=None, request_id=str(uuid4()), mode=self.mode, **_sent(rules),
+                governance=None, request_id=str(uuid4()), mode=self.mode, **sent_outcomes(rules),
             )
         except (ReviewCompatibilityError, OutcomesCompatibilityError):
             raise
@@ -444,10 +436,9 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
     def _submit(self, text: str, hook: HookLabel, request: Any, tool_name: str | None = None) -> Future[_Decision]:
         """Queue only the classification; outcome handlers run outside the queue's workers."""
         metadata = self._metadata(request)
-        checked = self._sync_firewall()._pending.submit(
-            partial(self._checked, text, hook, tool_name, metadata), conversation_id(metadata)
-        )
-        return then(
+        pending = self._sync_firewall()._pending
+        checked = pending.submit(partial(self._checked, text, hook, tool_name, metadata), conversation_id(metadata))
+        return pending.then(
             checked,
             partial(self._dispatch, text=text, hook=hook, tool_name=tool_name, metadata=metadata),
             _handled_by_rules,
@@ -992,6 +983,13 @@ def _with_protection(
     return result
 
 
+def _owned_options(options: dict[str, Any] | None) -> dict[str, Any]:
+    owned = dict(options or {})
+    if "outcomes" in owned:
+        owned["outcomes"] = snapshot_outcomes(owned["outcomes"])
+    return owned
+
+
 def _validate_compiled_mode(spec: dict[str, Any]) -> None:
     mode = spec.get("mode")
     if "mode" in spec and mode not in ("isolated", "fork"):
@@ -1014,7 +1012,7 @@ def create_protected_compiled_subagent(
     reject_conversation_options(agent_kwargs)
     if mode not in (None, "isolated", "fork"):
         raise ValueError("mode must be 'isolated', 'fork', or None")
-    options = middleware_options or {}
+    options = _owned_options(middleware_options)
     runnable = create_agent(
         model=model, tools=list(tools),
         middleware=_with_protection(middleware, firewall, options),
@@ -1047,7 +1045,7 @@ def create_protected_deep_agent(
     )
 
     reject_conversation_options(kwargs)
-    options = middleware_options or {}
+    options = _owned_options(middleware_options)
     supplied_root_middleware = list(kwargs.pop("middleware", ()) or ())
     root_middleware = _with_protection(
         supplied_root_middleware, firewall, options

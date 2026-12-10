@@ -11,23 +11,21 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from itertools import count
+from threading import Lock
 from typing import Any, TypeVar
+from weakref import WeakKeyDictionary
 
 from silmaril_security.sdk.exceptions import FirewallMiddlewareError
 from silmaril_security.sdk.hooks import HookLabel, hook_value
 from silmaril_security.sdk.types import BlockResult, OutcomeContext, OutcomeHandler, Outcomes
 
-SECURITY_OUTCOMES = (
-    "information_disclosure",
-    "secret_exposure",
-    "control_abuse",
-    "system_compromise",
-    "service_disruption",
-)
-RESERVED_OUTCOMES = (*SECURITY_OUTCOMES, "benign", "clean", "abuse", "constructor")
 _SLUG = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _HOOK_LABELS = frozenset(label.value for label in HookLabel) - {HookLabel.UNKNOWN.value}
 _Result = TypeVar("_Result")
+_HANDLER_IDS: WeakKeyDictionary[Any, int] = WeakKeyDictionary()
+_HANDLER_COUNT = count()
+_HANDLER_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -71,7 +69,12 @@ def merge_outcomes(*layers: Outcomes | None) -> Rules:
         if layer is not None and not isinstance(layer, Mapping):
             raise ValueError("Firewall: outcomes must be a mapping of slug to rule")
         for slug, declared in (layer or {}).items():
-            rules[slug] = _valid_rule(slug, {"prompt": declared} if isinstance(declared, str) else declared)
+            rule = _valid_rule(slug, {"prompt": declared} if isinstance(declared, str) else declared)
+            if rule.prompt is None and slug in rules and rules[slug].prompt is not None:
+                raise ValueError(
+                    f"Firewall: custom outcome {slug} needs a prompt; an earlier layer declares it with one"
+                )
+            rules[slug] = rule
     return rules
 
 
@@ -81,11 +84,11 @@ def _valid_rule(slug: Any, declared: Any) -> Rule:
             f"Firewall: outcome {slug!r} must be a prompt or a rule of prompt, hooks and handler"
         )
     prompt, hooks, handler = declared.get("prompt"), declared.get("hooks"), declared.get("handler")
-    if slug in SECURITY_OUTCOMES:
-        if prompt is not None:
-            raise ValueError(f"Firewall: built-in outcome {slug} takes no prompt")
-    elif not isinstance(slug, str) or not _SLUG.fullmatch(slug) or slug in RESERVED_OUTCOMES:
-        raise ValueError(f"Firewall: {slug!r} is not a usable custom outcome slug")
+    if not isinstance(slug, str) or not _SLUG.fullmatch(slug):
+        raise ValueError(f"Firewall: {slug!r} is not a usable outcome slug")
+    if prompt is None:
+        if handler is None:
+            raise ValueError(f"Firewall: outcome {slug} needs a prompt or a handler")
     elif not isinstance(prompt, str) or not prompt.strip():
         raise ValueError(f"Firewall: custom outcome {slug} needs a non-blank prompt")
     elif not _well_formed(prompt):
@@ -127,15 +130,50 @@ def wire_outcomes(rules: Rules) -> dict[str, str] | None:
     return prompts or None
 
 
+def _handler_id(handler: Any) -> int:
+    with _HANDLER_LOCK:
+        try:
+            known = _HANDLER_IDS.get(handler)
+            if known is None:
+                known = _HANDLER_IDS[handler] = next(_HANDLER_COUNT)
+        except TypeError:
+            return next(_HANDLER_COUNT)
+        return known
+
+
+def sent_outcomes(rules: Rules) -> dict[str, Any]:
+    """The custom outcomes to send with a check, as a keyword only when there are any."""
+    outcomes = wire_outcomes(rules)
+    return {} if outcomes is None else {"outcomes": outcomes}
+
+
+CONTINUED = object()
+
+
 def outcomes_hash(rules: Rules) -> str | None:
     """Identify the rules a verdict was enforced under; None when there were none.
 
-    Covers each rule's prompt and whether a handler decides it.
+    Covers each rule's prompt and which handler decides it.
     """
     if not rules:
         return None
-    identity = [[slug, rule.prompt, rule.handler is not None] for slug, rule in rules.items()]
+    identity = [
+        [slug, rule.prompt, None if rule.handler is None else _handler_id(rule.handler)]
+        for slug, rule in rules.items()
+    ]
     return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+class OutcomeLayers:
+    _outcomes: Outcomes | None
+
+    def _rules(self, hook: Any, *layers: Outcomes | None) -> Rules:
+        """The outcome rules for one call: the client's, then each later layer's, for its hook."""
+        return rules_for(merge_outcomes(self._outcomes, *layers), hook)
+
+    def _outcomes_hash(self, hook: Any, *layers: Outcomes | None) -> str | None:
+        """Identify the rules a check with this hook is enforced under, for remembered verdicts."""
+        return outcomes_hash(self._rules(hook, *layers))
 
 
 def triggered_outcomes(result: BlockResult) -> tuple[str, ...]:
@@ -146,16 +184,18 @@ def triggered_outcomes(result: BlockResult) -> tuple[str, ...]:
 
 
 def dispatch_order(rules: Rules, result: BlockResult) -> tuple[str, ...]:
-    """The order handlers run in: built-in security outcomes, then custom ones as declared.
+    """The order handlers run in: outcomes without a handler, declared or not, which block
+    before any handler, then built-in outcomes and then custom ones, each as declared.
 
-    The verdict only selects which outcomes triggered. An outcome no rule
-    declares runs last, where it blocks.
+    A rule without a prompt handles a built-in outcome. The verdict only
+    selects which outcomes triggered.
     """
     triggered = triggered_outcomes(result)
-    builtin = [slug for slug in SECURITY_OUTCOMES if slug in triggered]
-    declared = [slug for slug in rules if slug in triggered and slug not in SECURITY_OUTCOMES]
-    undeclared = [slug for slug in dict.fromkeys(triggered) if slug not in SECURITY_OUTCOMES and slug not in rules]
-    return (*builtin, *declared, *undeclared)
+    handled = {slug: rule for slug, rule in rules.items() if rule.handler is not None and slug in triggered}
+    blocking = [slug for slug in dict.fromkeys(triggered) if slug not in handled]
+    builtin = [slug for slug, rule in handled.items() if rule.prompt is None]
+    custom = [slug for slug, rule in handled.items() if rule.prompt is not None]
+    return (*blocking, *builtin, *custom)
 
 
 def _ends_before_handlers(result: BlockResult, triggered: tuple[str, ...]) -> bool:

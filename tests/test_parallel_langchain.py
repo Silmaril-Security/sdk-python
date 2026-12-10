@@ -170,7 +170,7 @@ def test_failed_run_leaves_no_deferred_verdicts(monkeypatch):
     handler.on_llm_error(RuntimeError("provider failed"), run_id=run_id)
     fw.flush()
 
-    assert handler._deferred.take(str(run_id)) == []
+    assert handler._deferred.pending(str(run_id)) == []
 
 
 def test_shadow_classifies_in_the_background_unless_failures_must_surface(monkeypatch):

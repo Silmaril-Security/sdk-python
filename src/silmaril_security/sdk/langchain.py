@@ -28,14 +28,13 @@ from silmaril_security.sdk._pending import (
     _retrieve,
     conversation_id,
     release_slot,
-    then,
 )
 from silmaril_security.sdk._rules import (
-    Rules,
+    CONTINUED,
     run_handlers,
     run_handlers_async,
+    sent_outcomes,
     snapshot_outcomes,
-    wire_outcomes,
 )
 from silmaril_security.sdk._thread_identity import (
     ThreadRuns,
@@ -78,6 +77,7 @@ from silmaril_security.sdk.types import (
 try:
     from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
     from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolMessage
     from langchain_core.runnables import Runnable, RunnableBinding, RunnableConfig
     from langchain_core.runnables.base import RunnableBindingBase
     from langchain_core.runnables.fallbacks import RunnableWithFallbacks
@@ -115,15 +115,6 @@ class _OutcomeReply(FirewallBlockedException):
 
     def __str__(self) -> str:
         return f"{super().__str__()}; an outcome handler supplied a reply"
-
-
-_CONTINUED = object()
-
-
-def _sent(rules: Rules) -> dict[str, Any]:
-    """The custom outcomes to send with a check, as a keyword only when there are any."""
-    outcomes = wire_outcomes(rules)
-    return {} if outcomes is None else {"outcomes": outcomes}
 
 
 def _outcome_context(
@@ -167,7 +158,7 @@ def _settle_handlers(
     """Raise unless the handlers let the event continue. A callback cannot return a value."""
     if isinstance(returned, _OutcomeReply):
         raise returned
-    if returned is not _CONTINUED:
+    if returned is not CONTINUED:
         raise _OutcomeReply(blocked(), returned) if handler._replies else blocked()
 
 
@@ -229,7 +220,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
     @track_callback(start=False)
     def on_chain_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         if self._thread_runs.root(run_id) == str(run_id):
-            self._deferred.take(str(run_id))
+            self._deferred.abandon(str(run_id))
 
     on_llm_error = on_chain_error
     on_tool_error = on_chain_error
@@ -257,7 +248,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
     def _forget_root(self, scope: str, run_id: UUID | str) -> None:
         """A failed verdict stays visible to sibling callbacks until its root run ends."""
         if scope == str(run_id):
-            self._deferred.take(scope)
+            self._deferred.abandon(scope)
 
     def _settle(self, run_id: UUID | str) -> None:
         """Wait for every verdict deferred by this execution before it proceeds."""
@@ -292,13 +283,10 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         elif not self.parallel:
             decide(classified())
         elif hook_label in _DEFERRED_LABELS:
+            pending = self.firewall._pending
             self._deferred.add(
                 self._thread_runs.root(run_id),
-                then(
-                    self.firewall._pending.submit(classified, conversation),
-                    decide,
-                    partial(self._handled, hook_label),
-                ),
+                pending.then(pending.submit(classified, conversation), decide, partial(self._handled, hook_label)),
             )
         else:
             self._settle(run_id)
@@ -316,7 +304,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
                 metadata=metadata,
                 request_id=str(uuid4()),
                 mode=self.mode,
-                **_sent(self.firewall._rules(hook_label, self.outcomes)),
+                **sent_outcomes(self.firewall._rules(hook_label, self.outcomes)),
             )
         except (ReviewCompatibilityError, OutcomesCompatibilityError):
             raise
@@ -373,7 +361,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
             returned = run_handlers(
                 self.firewall._rules(hook_label, self.outcomes),
                 _outcome_context(self, blocked, text, metadata, tool_input),
-                lambda: _CONTINUED,
+                lambda: CONTINUED,
             )
             _settle_handlers(self, returned, blocked)
             return
@@ -560,7 +548,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
     @track_callback(start=False)
     async def on_chain_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         if self._thread_runs.root(run_id) == str(run_id):
-            self._deferred.take(str(run_id))
+            self._deferred.abandon(str(run_id))
 
     on_llm_error = on_chain_error
     on_tool_error = on_chain_error
@@ -580,7 +568,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
     def _forget_root(self, scope: str, run_id: UUID | str) -> None:
         """A failed verdict stays visible to sibling callbacks until its root run ends."""
         if scope == str(run_id):
-            self._deferred.take(scope)
+            self._deferred.abandon(scope)
 
     async def _settle(self, run_id: UUID | str) -> None:
         """Wait for every verdict deferred by this execution before it proceeds."""
@@ -598,16 +586,8 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
 
         Parallel and background checks are queued; sequential checks are not.
         """
-        unevaluated = self._pending.unevaluated
-        unevaluated.enter()
-        completed = False
-        try:
+        with self._pending.unevaluated.flushing():
             await self._pending.drain(asyncio.current_task())
-            completed = True
-        finally:
-            error = unevaluated.leave(completed=completed)
-        if error is not None:
-            raise error
 
     async def _settle_root(self, run_id: UUID | str) -> None:
         if self._thread_runs.root(run_id) == str(run_id):
@@ -671,7 +651,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
                 metadata=metadata,
                 request_id=str(uuid4()),
                 mode=handler.mode,
-                **_sent(handler.firewall._rules(hook_label, handler.outcomes)),
+                **sent_outcomes(handler.firewall._rules(hook_label, handler.outcomes)),
             )
         except (ReviewCompatibilityError, OutcomesCompatibilityError):
             raise
@@ -721,7 +701,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
             )
 
             async def continued() -> Any:
-                return _CONTINUED
+                return CONTINUED
 
             returned = await run_handlers_async(
                 self._sync_handler.firewall._rules(hook_label, self._sync_handler.outcomes),
@@ -916,8 +896,6 @@ def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_
     called with a tool call; anything else is returned as given.
     """
     if tool_call is not None:
-        from langchain_core.messages import BaseMessage, ToolMessage
-
         content = reply.content
         if type(content).__name__ == "Command" and type(content).__module__.startswith("langgraph"):
             raise FirewallMiddlewareError("a Command cannot answer a tool call; reply with content or a ToolMessage")
@@ -934,13 +912,29 @@ def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_
         )
     if not chat_model or not isinstance(reply.content, str):
         return reply.content
-    from langchain_core.messages import AIMessage, AIMessageChunk
-
     return (AIMessageChunk if chunk else AIMessage)(content=reply.content)
 
 
+class _Gathered:
+    def __init__(self) -> None:
+        self.value: Any = None
+        self._started = False
+
+    def add(self, chunk: Any) -> Any:
+        try:
+            self.value = self.value + chunk if self._started else chunk
+        except TypeError:
+            self.value = chunk
+        self._started = True
+        return chunk
+
+    async def athrough(self, chunks: AsyncIterator[Any]) -> AsyncIterator[Any]:
+        async for chunk in chunks:
+            yield self.add(chunk)
+
+
 def _released(
-    chunks: Iterator[_Output], handlers: list[Any], chat_model: bool, tool_call: Any = None
+    chunks: Iterator[_Output], handlers: list[Any], chat_model: bool, tool_call: Callable[[], Any] = lambda: None
 ) -> Iterator[_Output]:
     """Hold chunks until every check started beside them has passed, waiting once the buffer is full.
 
@@ -964,14 +958,14 @@ def _released(
     except _OutcomeReply as reply:
         if delivered:
             raise
-        yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call)
+        yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call())
     finally:
         for handler in handlers:
             handler._thread_runs.clear()
 
 
 async def _areleased(
-    chunks: AsyncIterator[_Output], handlers: list[Any], chat_model: bool, tool_call: Any = None
+    chunks: AsyncIterator[_Output], handlers: list[Any], chat_model: bool, tool_call: Callable[[], Any] = lambda: None
 ) -> AsyncIterator[_Output]:
     held: list[_Output] = []
     delivered = False
@@ -992,7 +986,7 @@ async def _areleased(
     except _OutcomeReply as reply:
         if delivered:
             raise
-        yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call)
+        yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call())
     finally:
         try:
             close = getattr(chunks, "aclose", None)
@@ -1036,8 +1030,10 @@ def protect_langchain_runnable(
     answering = _answering(runnable)
     chat_model = isinstance(answering, BaseChatModel)
 
+    tool = isinstance(answering, BaseTool)
+
     def tool_call(value: Any) -> Any:
-        called = isinstance(answering, BaseTool) and isinstance(value, dict) and value.get("type") == "tool_call"
+        called = tool and isinstance(value, dict) and value.get("type") == "tool_call"
         return value if called and value.get("id") else None
 
     def make_callbacks(config):
@@ -1105,27 +1101,37 @@ def protect_langchain_runnable(
         def stream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> Iterator[_Output]:
             created: list[Any] = []
             return _released(
-                self._stream_binding(created).stream(input, config, **kwargs), created, chat_model, tool_call(input)
+                self._stream_binding(created).stream(input, config, **kwargs),
+                created, chat_model, partial(tool_call, input),
             )
 
         def transform(
             self, input: Iterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,
         ) -> Iterator[_Output]:
             created: list[Any] = []
-            return _released(self._stream_binding(created).transform(input, config, **kwargs), created, chat_model)
+            gathered = _Gathered()
+            return _released(
+                self._stream_binding(created).transform(map(gathered.add, input) if tool else input, config, **kwargs),
+                created, chat_model, lambda: tool_call(gathered.value),
+            )
 
         def astream(
             self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any,
         ) -> AsyncIterator[_Output]:
             created: list[Any] = []
             return _areleased(
-                self._stream_binding(created).astream(input, config, **kwargs), created, chat_model, tool_call(input)
+                self._stream_binding(created).astream(input, config, **kwargs),
+                created, chat_model, partial(tool_call, input),
             )
 
         def atransform(
             self, input: AsyncIterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,
         ) -> AsyncIterator[_Output]:
             created: list[Any] = []
-            return _areleased(self._stream_binding(created).atransform(input, config, **kwargs), created, chat_model)
+            gathered = _Gathered()
+            return _areleased(
+                self._stream_binding(created).atransform(gathered.athrough(input) if tool else input, config, **kwargs),
+                created, chat_model, lambda: tool_call(gathered.value),
+            )
 
     return PreservingRunnable(_ProtectedBinding(bound=runnable, config_factories=[native_callbacks]))
