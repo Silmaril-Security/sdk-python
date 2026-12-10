@@ -155,7 +155,7 @@ def _handler_id(handler: Any) -> int:
 def _forget(key: tuple[int, ...], dead: ref[Any]) -> None:
     known = _HANDLER_IDS.get(key)
     if known is not None and any(alive is dead for alive in known[0]):
-        del _HANDLER_IDS[key]
+        _HANDLER_IDS.pop(key, None)
 
 
 def _held_handler_id(key: tuple[int, ...], parts: tuple[Any, ...]) -> int:

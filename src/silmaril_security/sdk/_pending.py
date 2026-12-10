@@ -67,6 +67,11 @@ def _deciding(decided: Future[Any], decide: Callable[[_Verdict], _Result], verdi
     return decide(verdict)
 
 
+def _join_async_links() -> None:
+    unfinished = (link for link in _ASYNC_LINKS.get() if not link.done())
+    _ASYNC_LINKS.set((*unfinished, asyncio.current_task()))
+
+
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
     if not done.cancelled() and done.exception() is not None:
         LOG.warning("background classification failed", exc_info=done.exception())
@@ -435,7 +440,7 @@ class AsyncPendingVerdicts:
             if verdict.done():
                 return
             SLOT.set(release)
-            _ASYNC_LINKS.set((*_ASYNC_LINKS.get(), asyncio.current_task()))
+            _join_async_links()
             sending = asyncio.ensure_future(call())
             verdict.add_done_callback(lambda done: sending.cancel() if done.cancelled() else None)
             try:
@@ -456,7 +461,7 @@ class AsyncPendingVerdicts:
 
     def track(self, decision: Awaitable[_Result], after: asyncio.Future[Any]) -> asyncio.Task[_Result]:
         async def tracked() -> _Result:
-            _ASYNC_LINKS.set((*_ASYNC_LINKS.get(), asyncio.current_task()))
+            _join_async_links()
             return await decision
 
         task = asyncio.ensure_future(tracked())
@@ -530,15 +535,15 @@ class AsyncPendingVerdicts:
         that are awaiting the close.
         """
         own = self._active_links() if caller is not None else ()
-        if own:
+        if caller is not None and own:
             self._flushers[caller] = own
             self._skips.set()
         try:
-            while waiting := {
-                link
-                for link in self._outstanding
-                if not self._skippable(link, self._excluded(bool(own), closing))
-            }:
+            while True:
+                excluded = self._excluded(bool(own), closing)
+                waiting = {link for link in self._outstanding if not self._skippable(link, excluded)}
+                if not waiting:
+                    return
                 self._skips.clear()
                 skipped = asyncio.ensure_future(self._skips.wait())
                 try:
@@ -546,7 +551,7 @@ class AsyncPendingVerdicts:
                 finally:
                     skipped.cancel()
         finally:
-            if own:
+            if caller is not None and own:
                 self._flushers.pop(caller, None)
 
 
