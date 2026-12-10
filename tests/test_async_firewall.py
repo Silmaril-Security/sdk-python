@@ -128,9 +128,7 @@ async def test_batch_is_one_ordered_request_and_preserves_block_details():
 
     async def handle(request: httpx.Request) -> httpx.Response:
         payloads.append(json.loads(request.content))
-        return httpx.Response(
-            200, request=request, json=results(model_block(), decision())
-        )
+        return httpx.Response(200, request=request, json=results(model_block(), decision()))
 
     caller_metadata = [{"trace": "one"}, {"trace": "two"}]
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
@@ -304,7 +302,9 @@ async def test_owned_client_is_reused_closed_once_and_rejects_closed_use(monkeyp
 
 @pytest.mark.asyncio
 async def test_wrong_event_loop_is_rejected():
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response(request))) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: response(request))
+    ) as client:
         fw = AsyncFirewall(api_key="sk", api_url=TEST_API_URL, http_client=client)
         await fw.classify("bind")
 
@@ -700,7 +700,10 @@ async def test_aclose_from_classify_callback_does_not_deadlock(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_aclose_inside_active_request_raises_and_leaves_owned_pool_open(monkeypatch):
+@pytest.mark.parametrize("child_task", [False, True])
+async def test_aclose_inside_active_request_raises_and_leaves_owned_pool_open(
+    monkeypatch, child_task
+):
     attempts: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -722,7 +725,10 @@ async def test_aclose_inside_active_request_raises_and_leaves_owned_pool_open(mo
         nested = await fw.classify("nested request")
         assert nested.action == "allow"
         with pytest.raises(RuntimeError, match="active classification") as exc_info:
-            await fw.aclose()
+            if child_task:
+                await asyncio.create_task(fw.aclose())
+            else:
+                await fw.aclose()
         close_errors.append(str(exc_info.value))
 
     monkeypatch.setattr(fw, "_sleep_before_retry", close_during_retry)
@@ -1079,9 +1085,7 @@ async def test_custom_client_params_preserve_url_query_for_retries_and_fallback(
     async def no_sleep(attempt: int, retry_after: str | None) -> None:
         return None
 
-    api_url = (
-        f"{TEST_API_URL}?collision=url&repeat=url-one&repeat=url-two&url-only=present"
-    )
+    api_url = f"{TEST_API_URL}?collision=url&repeat=url-one&repeat=url-two&url-only=present"
     client_params = [
         ("client-only", "present"),
         ("collision", "client"),
@@ -1135,8 +1139,7 @@ async def test_build_request_keeps_httpx_relative_and_query_semantics():
         )
 
     assert str(request.url) == (
-        "https://client.test/root/relative"
-        "?client-only=present&collision=url&repeat=one&repeat=two"
+        "https://client.test/root/relative?client-only=present&collision=url&repeat=one&repeat=two"
     )
 
     async with httpx.AsyncClient(base_url="https://client.test/root/") as client:
@@ -1344,9 +1347,7 @@ async def test_classify_batch_snapshots_inputs_before_awaiting():
     async def handle(request: httpx.Request) -> httpx.Response:
         started.set()
         await release.wait()
-        return httpx.Response(
-            200, request=request, json=results(model_block(), decision())
-        )
+        return httpx.Response(200, request=request, json=results(model_block(), decision()))
 
     texts = ["attack", "safe"]
     hooks = [HookLabel.USER_INPUT, HookLabel.TOOL_RESPONSE]
@@ -1359,9 +1360,7 @@ async def test_classify_batch_snapshots_inputs_before_awaiting():
             http_client=client,
             on_classify=events.append,
         )
-        batch = asyncio.create_task(
-            fw.classify_batch(texts, hooks=hooks, tool_names=tool_names)
-        )
+        batch = asyncio.create_task(fw.classify_batch(texts, hooks=hooks, tool_names=tool_names))
         await asyncio.wait_for(started.wait(), timeout=1)
         texts.clear()
         hooks.clear()
@@ -1381,3 +1380,28 @@ async def test_classify_batch_snapshots_inputs_before_awaiting():
         HookLabel.USER_INPUT,
         "chat",
     )
+
+
+@pytest.mark.asyncio
+async def test_child_task_can_close_after_inherited_request_completes():
+    child = None
+    classify_finished = asyncio.Event()
+
+    async def close_after_request():
+        await classify_finished.wait()
+        await fw.aclose()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal child
+        child = asyncio.create_task(close_after_request())
+        return response(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        fw = AsyncFirewall(api_key="sk", api_url=TEST_API_URL, http_client=client)
+        result = await fw.classify("normal request")
+        assert result.action == "allow"
+        assert child is not None
+        classify_finished.set()
+        await asyncio.wait_for(child, timeout=1)
+        assert fw._closed
+        assert not client.is_closed

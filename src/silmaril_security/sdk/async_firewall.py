@@ -9,6 +9,8 @@ import inspect
 import logging
 import math
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
@@ -67,6 +69,11 @@ LOG = logging.getLogger("silmaril_security.sdk")
 _Result = TypeVar("_Result")
 
 
+@dataclass(slots=True)
+class _RequestScope:
+    active: bool = True
+
+
 async def _aread_capped_error_body(
     response: Any,
     transport_error: type[BaseException],
@@ -115,8 +122,7 @@ class AsyncFirewall:
             import httpx
         except ImportError as exc:  # pragma: no cover - exercised by packaging consumers
             raise ImportError(
-                "AsyncFirewall requires the async extra: "
-                'pip install "silmaril-security-sdk[async]"'
+                'AsyncFirewall requires the async extra: pip install "silmaril-security-sdk[async]"'
             ) from exc
 
         if not api_key:
@@ -149,7 +155,9 @@ class AsyncFirewall:
         self._closing = False
         self._closed = False
         self._active_requests = 0
-        self._request_task_depths: dict[asyncio.Task[Any], int] = {}
+        self._request_scopes: ContextVar[tuple[_RequestScope, ...]] = ContextVar(
+            "firewall_request_scopes", default=()
+        )
         self._idle = asyncio.Event()
         self._idle.set()
         self._close_task: asyncio.Task[None] | None = None
@@ -189,10 +197,10 @@ class AsyncFirewall:
             self._loop = loop
         elif loop is not self._loop:
             raise RuntimeError("AsyncFirewall cannot be used from a different event loop")
-        if asyncio.current_task() in self._request_task_depths:
+        if any(scope.active for scope in self._request_scopes.get()):
             raise RuntimeError(
                 "AsyncFirewall.aclose() cannot be called from inside an active "
-                "classification on the same task; close it after the call returns"
+                "classification or its child tasks; close it after the call returns"
             )
         blocker = self._pending.skip(asyncio.current_task())
         try:
@@ -420,9 +428,9 @@ class AsyncFirewall:
             mode=mode,
             review=requested_review,
         )
-        return (
-            await self._decide(payload, expected_length=1, mode=mode, review=requested_review)
-        )[0]
+        return (await self._decide(payload, expected_length=1, mode=mode, review=requested_review))[
+            0
+        ]
 
     async def _classify_batch_raw(
         self,
@@ -461,6 +469,8 @@ class AsyncFirewall:
     ) -> list[BlockResult]:
         decode = partial(_block_results, expected_length=expected_length, mode=mode, review=review)
         client = self._ensure_client()
+        scope = _RequestScope()
+        reset_scope = self._request_scopes.set((*self._request_scopes.get(), scope))
         self._begin_request()
         try:
             request = self._build_request(
@@ -479,6 +489,8 @@ class AsyncFirewall:
             self._route.legacy = True
             return results
         finally:
+            scope.active = False
+            self._request_scopes.reset(reset_scope)
             self._end_request()
 
     def _build_request(
@@ -525,10 +537,7 @@ class AsyncFirewall:
                 fallback_status = is_v2_attempt and is_fallback_status(response.status_code)
                 cancelled = False
                 try:
-                    if (
-                        response.status_code in _RETRYABLE_STATUS_CODES
-                        and attempt < max_retries
-                    ):
+                    if response.status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
                         retry_after = response.headers.get("Retry-After")
                         should_retry = True
                     elif response.status_code >= 300:
@@ -577,19 +586,9 @@ class AsyncFirewall:
     def _begin_request(self) -> None:
         self._active_requests += 1
         self._idle.clear()
-        task = asyncio.current_task()
-        if task is not None:
-            self._request_task_depths[task] = self._request_task_depths.get(task, 0) + 1
 
     def _end_request(self) -> None:
         self._active_requests -= 1
-        task = asyncio.current_task()
-        if task is not None:
-            depth = self._request_task_depths[task] - 1
-            if depth:
-                self._request_task_depths[task] = depth
-            else:
-                del self._request_task_depths[task]
         if self._active_requests == 0:
             self._idle.set()
 
