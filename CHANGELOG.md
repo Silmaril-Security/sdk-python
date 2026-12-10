@@ -23,8 +23,8 @@
   version 1 of the classify API. Only HTTP 404, 405, or a 403 with API
   Gateway's missing-route answer means the deployment lacks version 2; any
   other 403 stays `SilmarilApiError`. A 422 refuses custom outcomes when its
-  `detail` starts with `outcome`, `outcomes` or `custom outcomes`, or a
-  validation error's `loc` names `outcomes`.
+  `detail` contains the word `outcome` or `outcomes`, or a validation error's
+  `loc` names `outcomes`.
 - A call without a hook raises `ValueError` while a custom outcome is limited
   to hooks, as does a `classify_batch()` item without one. A rule without a
   prompt that is limited to hooks is not applied on such a call.

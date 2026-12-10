@@ -77,7 +77,7 @@ DEFAULT_MAX_RETRIES = 5
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 _MAX_BACKOFF_SECONDS = 30.0
 _MAX_ERROR_BODY_BYTES = 1 << 16
-_OUTCOME_REFUSAL = re.compile(r"(?:custom )?outcomes?\b", re.ASCII)
+_OUTCOME_REFUSAL = re.compile(r"\b(?:custom )?outcomes?\b", re.ASCII)
 _LEGACY_RESPONSE_MODE: FirewallMode = "block"
 _MISSING = object()
 _BATCH_DEPRECATION = (
@@ -199,7 +199,7 @@ def _refused_outcomes(
 
 def _names_outcomes(detail: Any) -> bool:
     if isinstance(detail, str):
-        return _OUTCOME_REFUSAL.match(detail) is not None
+        return _OUTCOME_REFUSAL.search(detail) is not None
     return isinstance(detail, list) and any(
         isinstance(item, Mapping) and isinstance(item.get("loc"), list) and "outcomes" in item["loc"]
         for item in detail

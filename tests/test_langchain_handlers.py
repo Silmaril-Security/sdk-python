@@ -307,13 +307,11 @@ async def test_a_bare_callback_handler_can_only_block(kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_outcomes_the_deployment_refuses_are_not_failed_open(kind):
-    runtime = guarded(
-        kind,
-        {"scraping": "line one\nline two"},
-        [(422, '{"detail": "outcome prompt contains a line break"}')],
-        fail_open=True,
-    )
+@pytest.mark.parametrize(
+    "detail", ["outcome prompt contains a line break", "this tenant is not entitled to per-request custom outcomes"]
+)
+async def test_outcomes_the_deployment_refuses_are_not_failed_open(kind, detail):
+    runtime = guarded(kind, {"scraping": "line one\nline two"}, [(422, {"detail": detail})], fail_open=True)
 
     with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
         await invoke(kind, runtime.runnable, "attack prompt")

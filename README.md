@@ -495,8 +495,9 @@ What a reply becomes:
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK raises `OutcomesCompatibilityError`
 instead of treating the answer as a pass. A 422 refuses them when its `detail`
-text starts with `outcome`, `outcomes` or `custom outcomes`, as the Firewall's
-refusals do, or a validation error's `loc` names `outcomes`. A call with custom
+text contains the word `outcome` or `outcomes`, as every Firewall refusal of
+custom outcomes does (`primary_outcome` or `outcome_hint` does not count), or
+a validation error's `loc` names `outcomes`. A call with custom
 outcomes is never sent to version 1 of the classify API: when version 2 answers
 HTTP 404 or 405, or 403 with API Gateway's missing-route answer
 (`{"message": "Missing Authentication Token"}`), the error carries that
@@ -504,7 +505,9 @@ response as its cause, and the next call tries version 2 again. Any other 403,
 such as a revoked key, raises `SilmarilApiError`, which fail-open adapters let
 through. Fail-open adapters propagate `OutcomesCompatibilityError`, and when
 the check ran in the background `flush()` raises it for every flush waiting
-when the check failed; a later flush does not.
+when the check failed; a later flush does not. An error from a background
+check that failed before any flush began is only logged, through the
+`background classification failed` warning.
 
 ## Backend Decisions
 

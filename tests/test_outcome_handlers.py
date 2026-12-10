@@ -740,11 +740,20 @@ async def test_a_continuation_started_but_not_awaited_still_decides_the_result()
 @pytest.mark.parametrize("kind", KINDS)
 async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_not(kind):
     for detail in [
+        "outcomes cannot be combined with texts",
         "outcomes exceed 16 rules",
+        'outcome slug "Bad" must match ^[a-z][a-z0-9_]{0,63}$',
         'outcome slug "x" is reserved',
         'outcome "x" must have a non-blank prompt',
-        "outcome options take 1100 tokens; at most 1024 are allowed",
+        'outcome "x" prompt exceeds 500 characters',
+        'outcome "x" prompt must be one line without control characters',
         "custom outcomes are not supported by this deployment's decision model",
+        "this tenant is not entitled to per-request custom outcomes",
+        'outcome slug "x" is already defined by the tenant\'s default outcomes',
+        'outcome slug "x" collides with the tenant\'s active legacy outcomes',
+        "default and request outcomes together exceed 16 rules",
+        "outcome options need up to 1100 tokens; this tenant's window allows 1024",
+        "outcome options take 1100 tokens; at most 1024 are allowed",
         "custom outcomes need an authenticated organization or API key",
         [{"loc": ["body", "outcomes", "scraping"], "msg": "too long"}],
     ]:
@@ -760,8 +769,8 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
         ({"scraping": SCRAPING}, '{"detail": "primary_outcome threshold misconfigured"}'),
         ({"scraping": SCRAPING}, '{"detail": "metadata.outcome_hint must be a string"}'),
         ({"scraping": SCRAPING}, '{"detail": "outcome_hint is invalid"}'),
-        ({"scraping": SCRAPING}, '{"detail": "the outcomes field is invalid"}'),
         ({"scraping": SCRAPING}, '{"detail": "Outcomes exceed 16 rules"}'),
+        ({"scraping": SCRAPING}, '{"detail": "the custom_outcomes flag is invalid"}'),
         ({"scraping": SCRAPING}, echoed),
         ({"scraping": SCRAPING}, "outcome service unavailable"),
     ]:

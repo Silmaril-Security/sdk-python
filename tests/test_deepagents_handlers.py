@@ -191,6 +191,11 @@ async def test_a_handlers_error_and_unevaluated_outcomes_are_not_failed_open(kin
     with pytest.raises(OutcomesCompatibilityError):
         await call(kind, "tool", unevaluated.middleware, request(), tool_result(), [])
 
+    entitlement = {"detail": "this tenant is not entitled to per-request custom outcomes"}
+    unentitled = guarded(kind, {"bulk_export": EXPORT}, [(422, entitlement)], fail_open=True)
+    with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
+        await call(kind, "tool", unentitled.middleware, request(), tool_result(), [])
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
