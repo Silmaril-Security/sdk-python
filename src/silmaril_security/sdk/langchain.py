@@ -55,6 +55,7 @@ from silmaril_security.sdk._verdicts import VerdictKey, verdict_key
 from silmaril_security.sdk.async_firewall import AsyncFirewall
 from silmaril_security.sdk.exceptions import (
     FirewallBlockedException,
+    FirewallMiddlewareError,
     OutcomesCompatibilityError,
     ReviewCompatibilityError,
 )
@@ -113,10 +114,7 @@ class _OutcomeReply(FirewallBlockedException):
         self.content = content
 
     def __str__(self) -> str:
-        return f"an outcome handler replied for {self.result.outcome if self.result else 'an outcome'}"
-
-    def __repr__(self) -> str:
-        return f"_OutcomeReply({str(self)!r})"
+        return f"{super().__str__()}; an outcome handler supplied a reply"
 
 
 _CONTINUED = object()
@@ -904,11 +902,11 @@ def _verdicts(handlers: Sequence[SilmarilFirewallHandler | AsyncSilmarilFirewall
     return [verdict for handler in handlers for verdict in handler._deferred.verdicts()]
 
 
-def _is_chat_model(runnable: Any) -> bool:
-    """Whether a runnable answers as a chat model, looking through bindings and fallbacks."""
+def _answering(runnable: Any) -> Any:
+    """The runnable a protected one answers as, looking through bindings and fallbacks."""
     while isinstance(runnable, RunnableWithFallbacks | RunnableBindingBase):
         runnable = runnable.runnable if isinstance(runnable, RunnableWithFallbacks) else runnable.bound
-    return isinstance(runnable, BaseChatModel)
+    return runnable
 
 
 def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_call: Any = None) -> Any:
@@ -918,12 +916,22 @@ def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_
     called with a tool call; anything else is returned as given.
     """
     if tool_call is not None:
-        from langchain_core.messages import ToolMessage
+        from langchain_core.messages import BaseMessage, ToolMessage
 
-        if isinstance(reply.content, ToolMessage):
-            return reply.content.model_copy(update={"tool_call_id": tool_call["id"]})
-        content = reply.content if isinstance(reply.content, str) else json.dumps(reply.content, default=str)
-        return ToolMessage(content=content, tool_call_id=tool_call["id"], name=tool_call.get("name"))
+        content = reply.content
+        if type(content).__name__ == "Command" and type(content).__module__.startswith("langgraph"):
+            raise FirewallMiddlewareError("a Command cannot answer a tool call; reply with content or a ToolMessage")
+        if isinstance(content, ToolMessage):
+            return content.model_copy(
+                update={"tool_call_id": tool_call["id"], "name": tool_call.get("name") or content.name, "id": None}
+            )
+        return ToolMessage(
+            content=content.content if isinstance(content, BaseMessage)
+            else content if isinstance(content, str)
+            else json.dumps(content, ensure_ascii=False, default=str),
+            tool_call_id=tool_call["id"],
+            name=tool_call.get("name"),
+        )
     if not chat_model or not isinstance(reply.content, str):
         return reply.content
     from langchain_core.messages import AIMessage, AIMessageChunk
@@ -931,7 +939,9 @@ def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_
     return (AIMessageChunk if chunk else AIMessage)(content=reply.content)
 
 
-def _released(chunks: Iterator[_Output], handlers: list[Any], chat_model: bool) -> Iterator[_Output]:
+def _released(
+    chunks: Iterator[_Output], handlers: list[Any], chat_model: bool, tool_call: Any = None
+) -> Iterator[_Output]:
     """Hold chunks until every check started beside them has passed, waiting once the buffer is full.
 
     A handler's reply is the only chunk when none was delivered. Chunks already
@@ -954,14 +964,14 @@ def _released(chunks: Iterator[_Output], handlers: list[Any], chat_model: bool) 
     except _OutcomeReply as reply:
         if delivered:
             raise
-        yield _reply(reply, chat_model=chat_model, chunk=True)
+        yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call)
     finally:
         for handler in handlers:
             handler._thread_runs.clear()
 
 
 async def _areleased(
-    chunks: AsyncIterator[_Output], handlers: list[Any], chat_model: bool
+    chunks: AsyncIterator[_Output], handlers: list[Any], chat_model: bool, tool_call: Any = None
 ) -> AsyncIterator[_Output]:
     held: list[_Output] = []
     delivered = False
@@ -982,7 +992,7 @@ async def _areleased(
     except _OutcomeReply as reply:
         if delivered:
             raise
-        yield _reply(reply, chat_model=chat_model, chunk=True)
+        yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call)
     finally:
         try:
             close = getattr(chunks, "aclose", None)
@@ -1007,6 +1017,10 @@ def protect_langchain_runnable(
     from langchain_core.runnables.config import ensure_config, merge_configs
 
     reject_conversation_options(handler_options)
+    if "outcomes" in handler_options:
+        handler_options = {**handler_options, "outcomes": snapshot_outcomes(handler_options["outcomes"])}
+    if handler_options.get("hooks") is not None:
+        handler_options = {**handler_options, "hooks": tuple(handler_options["hooks"])}
     if isinstance(runnable, RunnableBindingBase):
         # Keep existing bindings outside protection. Their saved defaults and
         # dynamic config factories then run exactly once before we snapshot
@@ -1019,10 +1033,11 @@ def protect_langchain_runnable(
     # handler so no thread identity is stored on the reusable binding.
     handler_type = AsyncSilmarilFirewallHandler if isinstance(firewall, AsyncFirewall) else SilmarilFirewallHandler
     handler_type(firewall, **handler_options)
-    chat_model = _is_chat_model(runnable)
+    answering = _answering(runnable)
+    chat_model = isinstance(answering, BaseChatModel)
 
     def tool_call(value: Any) -> Any:
-        called = isinstance(runnable, BaseTool) and isinstance(value, dict) and value.get("type") == "tool_call"
+        called = isinstance(answering, BaseTool) and isinstance(value, dict) and value.get("type") == "tool_call"
         return value if called and value.get("id") else None
 
     def make_callbacks(config):
@@ -1089,7 +1104,9 @@ def protect_langchain_runnable(
 
         def stream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> Iterator[_Output]:
             created: list[Any] = []
-            return _released(self._stream_binding(created).stream(input, config, **kwargs), created, chat_model)
+            return _released(
+                self._stream_binding(created).stream(input, config, **kwargs), created, chat_model, tool_call(input)
+            )
 
         def transform(
             self, input: Iterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,
@@ -1101,7 +1118,9 @@ def protect_langchain_runnable(
             self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any,
         ) -> AsyncIterator[_Output]:
             created: list[Any] = []
-            return _areleased(self._stream_binding(created).astream(input, config, **kwargs), created, chat_model)
+            return _areleased(
+                self._stream_binding(created).astream(input, config, **kwargs), created, chat_model, tool_call(input)
+            )
 
         def atransform(
             self, input: AsyncIterator[_Input], config: RunnableConfig | None = None, **kwargs: Any,

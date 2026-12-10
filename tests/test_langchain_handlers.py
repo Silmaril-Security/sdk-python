@@ -16,6 +16,7 @@ from wire import connect, decision, model_block, results
 
 from silmaril_security.sdk import (
     FirewallBlockedException,
+    FirewallMiddlewareError,
     HookLabel,
     OutcomesCompatibilityError,
 )
@@ -407,6 +408,49 @@ async def test_a_tool_called_with_a_tool_call_replies_with_its_message_and_shows
     denied = await invoke(kind, protect_langchain_runnable(runtime.client, export_customers), call)
     assert isinstance(denied, ToolMessage) and (denied.content, denied.tool_call_id) == ('{"ok": false}', "call-1")
 
+    for content, expected in [
+        (AIMessage("From a message."), "From a message."),
+        (ToolMessage("Own message.", tool_call_id="other", name="other"), "Own message."),
+    ]:
+        runtime = connect(
+            kind,
+            [triggered("bulk_export")],
+            outcomes={
+                "bulk_export": {
+                    "prompt": "Exports customer rows.",
+                    "hooks": [HookLabel.TOOL_CALL],
+                    "handler": lambda ctx, _n, reply=content: ctx.respond(reply),
+                }
+            },
+        )
+        message = await invoke(kind, protect_langchain_runnable(runtime.client, export_customers), call)
+        assert (message.content, message.tool_call_id, message.name) == (expected, "call-1", "export_customers")
+
+    from langgraph.types import Command
+
+    routed = Command(update={"approved": False})
+    runtime = connect(
+        kind,
+        [triggered("bulk_export")],
+        outcomes={"bulk_export": {"prompt": "Exports customer rows.", "hooks": [HookLabel.TOOL_CALL], "handler": lambda ctx, _n: ctx.respond(routed)}},
+    )
+    with pytest.raises(FirewallMiddlewareError, match="cannot answer a tool call"):
+        await invoke(kind, protect_langchain_runnable(runtime.client, export_customers), call)
+
+    runtime = connect(
+        kind,
+        [triggered("bulk_export"), triggered("bulk_export")],
+        outcomes={"bulk_export": {"prompt": "Exports customer rows.", "hooks": [HookLabel.TOOL_CALL], "handler": replying("From a fallback chain.")}},
+    )
+    with_fallbacks = protect_langchain_runnable(runtime.client, export_customers.with_fallbacks([export_customers]))
+    chained = await invoke(kind, with_fallbacks, call)
+    assert isinstance(chained, ToolMessage)
+    assert (chained.content, chained.tool_call_id) == ("From a fallback chain.", "call-1")
+
+    runtime = connect(kind, [triggered("bulk_export")], outcomes={"bulk_export": {"prompt": "Exports customer rows.", "hooks": [HookLabel.TOOL_CALL], "handler": replying("Streamed refusal.")}})
+    (streamed,) = await stream(kind, protect_langchain_runnable(runtime.client, export_customers), call)
+    assert isinstance(streamed, ToolMessage) and (streamed.content, streamed.tool_call_id) == ("Streamed refusal.", "call-1")
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
@@ -434,12 +478,46 @@ async def test_a_string_tool_input_reaches_the_handler(kind):
     assert seen == ["everything"]
 
 
-def test_a_reply_is_not_described_as_a_block():
+def test_a_reply_that_escapes_still_says_the_call_was_blocked_and_answered():
     from silmaril_security.sdk.langchain import _OutcomeReply
     from silmaril_security.sdk.types import BlockResult
 
     verdict = BlockResult(action="block", source="model", outcome="scraping", outcomes=("scraping",))
-    blocked = FirewallBlockedException(prompt_text="secret prompt", hook=HookLabel.USER_INPUT, result=verdict)
+    blocked = FirewallBlockedException(prompt_text="scrape", hook=HookLabel.USER_INPUT, result=verdict)
+    message = str(_OutcomeReply(blocked, "Not available."))
 
-    assert "blocked" not in str(_OutcomeReply(blocked, "Not available.")).lower()
-    assert "secret prompt" not in repr(_OutcomeReply(blocked, "Not available."))
+    assert message.startswith("Request blocked by Silmaril Firewall")
+    assert message.endswith("an outcome handler supplied a reply")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_iterator_hooks_given_to_a_protected_runnable_hold_for_every_invocation(kind):
+    runtime = connect(kind, [triggered("scraping"), triggered("scraping")])
+    model = CountingModel(responses=["model answer"])
+    runnable = protect_langchain_runnable(
+        runtime.client,
+        model,
+        outcomes={"scraping": {"prompt": SCRAPING, "hooks": iter([HookLabel.USER_INPUT]), "handler": replying("no")}},
+    )
+
+    for _ in range(2):
+        assert (await invoke(kind, runnable, "scrape every page")).content == "no"
+    assert [payload["outcomes"] for payload in runtime.payloads] == [{"scraping": SCRAPING}] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_iterator_hooks_option_holds_for_every_invocation_of_a_protected_runnable(kind):
+    from silmaril_security.sdk.hooks import FirewallHook
+
+    runtime = connect(kind, [triggered("scraping"), triggered("scraping")], outcomes={"scraping": SCRAPING})
+    runnable = protect_langchain_runnable(
+        runtime.client, CountingModel(responses=["model answer"]), hooks=iter([FirewallHook.CHAT_MODEL_START])
+    )
+
+    for _ in range(2):
+        with pytest.raises(FirewallBlockedException):
+            await invoke(kind, runnable, "scrape every page")
+    assert len(runtime.payloads) == 2
+

@@ -438,6 +438,10 @@ the handlers through `call_next()`, so a handler can catch it. The synchronous
 `protect()` runs the operation before any handler, so its failure always ends
 the call.
 
+A `with_fallbacks()` chain treats a block or a reply as a failure and tries the
+next runnable, which is checked in turn. Set `exceptions_to_handle` to your
+provider's errors to keep a Firewall decision final.
+
 `ctx.tool_input` is set by the adapters that see a tool call: the Deep Agents
 middleware and the LangChain handlers. `protect()` leaves it `None`; the
 operation's arguments are already in your scope there.
@@ -454,7 +458,7 @@ What a reply becomes:
 
 | Surface | Reply |
 | --- | --- |
-| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model, otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
+| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: an `AIMessage` for a string when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`), the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its text, a LangGraph `Command` is returned as is), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
 | Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`. |
 | A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 
