@@ -50,6 +50,9 @@ jobs:
               output.write('should_test=' + str(selected).lower() + '\n')
           PYCODE
 
+      - name: Install release version parser
+        run: python -m pip install packaging==25.0
+
       - name: Decide whether to release
         id: plan
         run: |
@@ -86,7 +89,9 @@ jobs:
           import urllib.error
           import urllib.request
 
-          version = sys.argv[1]
+          from packaging.version import Version
+
+          version = str(Version(sys.argv[1]))
           url = f"https://pypi.org/pypi/silmaril-security-sdk/{version}/json"
           try:
               with urllib.request.urlopen(url, timeout=20) as response:
