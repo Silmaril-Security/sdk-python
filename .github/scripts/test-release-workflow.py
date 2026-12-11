@@ -133,6 +133,26 @@ class ReleaseWorkflowTests(unittest.TestCase):
                         exec(script, {})
                         self.assertEqual(output.getvalue(), "200\n")
 
+    def test_pypi_reconciliation_uses_canonical_prerelease_filenames(self):
+        script = self.plan.split("status=\"$(python - \"$version\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        canonical = "1.2.3rc1"
+        urls = [
+            {"filename": f"silmaril_security_sdk-{canonical}-py3-none-any.whl"},
+            {"filename": f"silmaril_security_sdk-{canonical}.tar.gz"},
+        ]
+        response = BytesIO(json.dumps({"urls": urls}).encode())
+        response.status = 200
+        with (
+            patch.object(sys, "argv", ["-", "1.2.3-rc1"]),
+            patch.object(request, "urlopen", return_value=response) as urlopen,
+            redirect_stdout(StringIO()) as output,
+        ):
+            exec(script, {})
+        urlopen.assert_called_once_with(
+            f"https://pypi.org/pypi/silmaril-security-sdk/{canonical}/json", timeout=20
+        )
+        self.assertEqual(output.getvalue(), "200\n")
+
     def test_release_is_created_only_for_missing_metadata_and_an_existing_tag(self):
         for status, tag, exit_code, attempted, created in [
             (200, 0, 0, False, False),
