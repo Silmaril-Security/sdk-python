@@ -10,7 +10,9 @@ from uuid import UUID
 from typing_extensions import deprecated
 
 from silmaril_security.sdk.hooks import HookLabel
-from silmaril_security.sdk.types import BlockedBatchItem, BlockResult, ReviewLevel
+
+if TYPE_CHECKING:
+    from silmaril_security.sdk.types import BlockedBatchItem, BlockResult, ReviewLevel
 
 _MAX_PROMPT_DISPLAY_LEN = 100
 _EVIDENCE_FIELDS = ("action", "source", "confidence", "severity", "outcome")
@@ -50,6 +52,18 @@ class ReviewCompatibilityError(Exception):
             "Firewall: backend did not acknowledge requested review "
             f"{self.requested!r} (got {self.acknowledged!r})"
         )
+
+
+class OutcomesCompatibilityError(Exception):
+    """Raised when custom outcomes were sent and the deployment did not evaluate them."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"Firewall: custom outcomes were not evaluated: {reason}")
+
+
+class FirewallMiddlewareError(Exception):
+    """Raised when an outcome handler is misused or its outcome threads are all busy."""
 
 
 class FirewallBlockedException(Exception):

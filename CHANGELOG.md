@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.1.0
+
+- Add custom outcomes (Classify contract 2.1.0). Rules are set with `outcomes`
+  on the client, a framework adapter, or a call, are sent as a flat
+  `{slug: prompt}` map, and every triggered outcome is returned in
+  `BlockResult.outcomes`.
+- Add outcome handlers. In Block mode `protect()`, the LangChain handlers and
+  the Deep Agents middleware run each triggered outcome's `(ctx, call_next)`
+  handler, which can continue, replace the result, or raise. A rule without a
+  prompt handles the built-in outcome of its slug; the deployment decides which
+  slugs clash with built-in outcomes. A triggered outcome without a handler,
+  declared or not, blocks before any handler runs; otherwise handlers run rules without a prompt
+  first, then custom outcomes, each as declared, and one that returns nothing
+  without calling `call_next()` leaves the block standing.
+  `AsyncFirewall` and the async adapters accept `async def` handlers.
+  `ctx.respond(content)` builds an adapter's own reply, and a LangGraph
+  `Command` can be returned as the model's turn in Deep Agents.
+- Add `OutcomesCompatibilityError`, raised when custom outcomes were sent and
+  the deployment did not evaluate or refused them, and
+  `FirewallMiddlewareError`. A call with custom outcomes never falls back to
+  version 1 of the classify API. Only HTTP 404, 405, or a 403 with API
+  Gateway's missing-route answer means the deployment lacks version 2; any
+  other 403 stays `SilmarilApiError`. A 422 refuses custom outcomes when its
+  `detail` contains the word `outcome` or `outcomes`, or a validation error's
+  `loc` names `outcomes`.
+- A call without a hook raises `ValueError` while a custom outcome is limited
+  to hooks, as does a `classify_batch()` item without one. A rule without a
+  prompt that is limited to hooks is not applied on such a call.
+- `flush()` can now raise: it raises the `OutcomesCompatibilityError` of a
+  background check whose custom outcomes the deployment did not evaluate, to
+  every flush waiting when the check failed. It also waits for the outcome
+  handlers of queued checks, which run on up to 2,048 threads, including
+  checks a handler starts; when all are busy, a further check's handlers fail
+  with `FirewallMiddlewareError` instead of waiting. With the async Deep Agents
+  hooks on a synchronous client it also waits for handlers on the event loop,
+  so calling it on that loop raises `RuntimeError`; use `asyncio.to_thread()`.
+  A run that fails cancels the handlers it has not joined; its queued
+  classifications still finish and report to `on_classify`.
+- `protect_langchain_runnable()` replies with a handler's result from
+  `invoke()`, streams and `batch()`; a chat model replies with a message, or an
+  `AIMessageChunk` when streamed. A reply to a step nested inside a protected
+  runnable that is neither a chat model nor a tool is the block it stands for.
+- A verdict remembered for a conversation is keyed by the outcome rules its
+  check was enforced under.
+- Deprecate `classify_batch()`, which now emits `DeprecationWarning`. Send one
+  `classify()` per input. On a client with custom outcomes it raises
+  `OutcomesCompatibilityError`, because a batch cannot carry them.
+
 ## 1.0.8
 
 - Honor a retryable response's `Retry-After` header in the async client even if

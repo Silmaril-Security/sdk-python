@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from threading import Lock, local
+from threading import BoundedSemaphore, Lock, Thread, local
 from typing import Any, TypeVar
+
+from silmaril_security.sdk.exceptions import FirewallMiddlewareError, OutcomesCompatibilityError
 
 LOG = logging.getLogger("silmaril_security.sdk")
 
@@ -22,7 +25,9 @@ MAX_DEFERRED_SCOPES = 4096
 RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default=None)
 QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
 SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
-_ASYNC_LINK: ContextVar[asyncio.Task[None] | None] = ContextVar("silmaril_async_link", default=None)
+_ASYNC_LINKS: ContextVar[tuple[asyncio.Task[Any], ...]] = ContextVar("silmaril_async_links", default=())
+_DECISIONS: ContextVar[tuple[Future[Any], ...]] = ContextVar("silmaril_decisions", default=())
+MAX_OUTCOME_THREADS = DEFAULT_MAX_CONCURRENT * DEFAULT_MAX_QUEUED
 
 _Verdict = TypeVar("_Verdict")
 _Result = TypeVar("_Result")
@@ -57,9 +62,64 @@ def release_slot() -> None:
         release()
 
 
+def _deciding(decided: Future[Any], decide: Callable[[_Verdict], _Result], verdict: _Verdict) -> _Result:
+    _DECISIONS.set((*_DECISIONS.get(), decided))
+    return decide(verdict)
+
+
+def _join_async_links() -> None:
+    unfinished = (link for link in _ASYNC_LINKS.get() if not link.done())
+    _ASYNC_LINKS.set((*unfinished, asyncio.current_task()))
+
+
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
     if not done.cancelled() and done.exception() is not None:
         LOG.warning("background classification failed", exc_info=done.exception())
+
+
+class _Waiter:
+    error: OutcomesCompatibilityError | None = None
+
+
+class _Unevaluated:
+    """Gives a background check's unevaluated outcomes to every flush waiting when it happened.
+
+    Nothing joins a background check, so only a flush can raise it; a flush that
+    starts afterwards does not.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._waiters: set[_Waiter] = set()
+
+    def report(self, done: Future[Any] | asyncio.Future[Any]) -> None:
+        _report(done)
+        error = None if done.cancelled() else done.exception()
+        if isinstance(error, OutcomesCompatibilityError):
+            with self._lock:
+                for waiter in self._waiters:
+                    waiter.error = waiter.error or error
+
+    @contextmanager
+    def flushing(self) -> Iterator[None]:
+        """Raise the error once the flush inside completes; one that does not discards it."""
+        waiter = _Waiter()
+        with self._lock:
+            self._waiters.add(waiter)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._waiters.discard(waiter)
+        if waiter.error is not None:
+            raise waiter.error
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 def _retrieve(done: asyncio.Future[Any]) -> None:
@@ -113,11 +173,15 @@ class PendingVerdicts:
         self._executor = ThreadPoolExecutor(
             max_workers=max_concurrent, thread_name_prefix="silmaril-classify"
         )
+        self._deciders = ThreadPoolExecutor(max_workers=MAX_OUTCOME_THREADS, thread_name_prefix="silmaril-outcome")
+        self._capacity = BoundedSemaphore(MAX_OUTCOME_THREADS)
         self._lock = Lock()
         self._worker = local()
         self._depths = _Depths(max_concurrent, max_queued)
         self._tails: dict[str, Future[None]] = {}
         self._outstanding: set[Future[None]] = set()
+        self._loops: dict[Future[Any], asyncio.AbstractEventLoop] = {}
+        self.unevaluated = _Unevaluated()
 
     def submit(
         self,
@@ -135,7 +199,7 @@ class PendingVerdicts:
         context = copy_context()
         if background:
             context.run(RETRY_LIMIT.set, BACKGROUND_RETRIES)
-            pending.add_done_callback(_report)
+            pending.add_done_callback(self.unevaluated.report)
         with self._lock:
             if not self._depths.enter(conversation, background):
                 pending.set_result(None)
@@ -155,6 +219,95 @@ class PendingVerdicts:
         else:
             previous.add_done_callback(start)
         return pending
+
+    def then(
+        self,
+        classified: Future[_Verdict],
+        decide: Callable[[_Verdict], _Result],
+        handled: Callable[[_Verdict], bool],
+    ) -> Future[_Result]:
+        """A queued classification's decision, made once the verdict arrives.
+
+        A verdict whose outcome handlers will run is decided on the queue's
+        outcome workers, because a handler may wait on a person or call the
+        client again and must not hold a classification worker. Any other is
+        decided where it arrives.
+        """
+        decided: Future[_Result] = Future()
+        context = copy_context()
+        nested = bool(_DECISIONS.get())
+        with self._lock:
+            self._outstanding.add(decided)
+        decided.add_done_callback(self._forget)
+
+        def run(done: Future[_Verdict]) -> None:
+            if not decided.set_running_or_notify_cancel():
+                return
+            active = getattr(self._worker, "active", False)
+            self._worker.active = True
+            try:
+                decided.set_result(context.run(_deciding, decided, decide, done.result()))
+            except BaseException as error:
+                decided.set_exception(error)
+            finally:
+                self._worker.active = active
+
+        def start(done: Future[_Verdict]) -> None:
+            if decided.cancelled():
+                return
+            try:
+                if not done.cancelled() and done.exception() is None and handled(done.result()):
+                    self._on_pool(run, done, nested)
+                    return
+            except BaseException as error:
+                if decided.set_running_or_notify_cancel():
+                    decided.set_exception(error)
+                return
+            run(done)
+
+        classified.add_done_callback(start)
+        return decided
+
+    def _on_pool(self, run: Callable[[Future[Any]], None], done: Future[Any], nested: bool) -> None:
+        if not self._capacity.acquire(blocking=False):
+            raise FirewallMiddlewareError(
+                f"{MAX_OUTCOME_THREADS} outcome handlers are already running; this check's handlers cannot start"
+            )
+
+        def released() -> None:
+            try:
+                run(done)
+            finally:
+                self._capacity.release()
+
+        try:
+            if nested:
+                Thread(target=released, name="silmaril-outcome-nested").start()
+            else:
+                self._deciders.submit(released)
+        except BaseException:
+            self._capacity.release()
+            raise
+
+    def hold(self, decision: Awaitable[_Result]) -> asyncio.Task[_Result]:
+        held: Future[None] = Future()
+
+        async def holding() -> _Result:
+            _DECISIONS.set((*_DECISIONS.get(), held))
+            return await decision
+
+        task = asyncio.ensure_future(holding())
+        with self._lock:
+            self._outstanding.add(held)
+            self._loops[held] = task.get_loop()
+        held.add_done_callback(self._forget)
+        task.add_done_callback(lambda _done: held.set_result(None))
+        return task
+
+    def _forget(self, done: Future[Any]) -> None:
+        with self._lock:
+            self._outstanding.discard(done)
+            self._loops.pop(done, None)
 
     def _run(
         self,
@@ -184,14 +337,24 @@ class PendingVerdicts:
             link.set_result(None)
 
     def drain(self) -> None:
-        """Wait for every classification queued so far, foreground or background."""
+        """Wait for every classification queued so far, foreground or background.
+
+        A drain carrying an outcome handler's context, such as one the handler
+        runs through ``asyncio.to_thread``, skips the decisions that handler is
+        part of, because none of them can finish first.
+        """
         if getattr(self._worker, "active", False):
             raise RuntimeError("flush() cannot run inside a queued classification callback")
+        own = _DECISIONS.get()
         while True:
             with self._lock:
-                outstanding = set(self._outstanding)
+                waiting = self._outstanding.difference(own)
+                loops = {held: self._loops[held] for held in waiting if held in self._loops}
+                outstanding = {held for held in waiting if held not in loops or not loops[held].is_closed()}
             if not outstanding:
                 return
+            if _running_loop() in loops.values():
+                raise RuntimeError("flush() would block the event loop its checks run on; call it with asyncio.to_thread()")
             wait(outstanding)
 
 
@@ -210,10 +373,12 @@ class AsyncPendingVerdicts:
         self._depths = _Depths(max_concurrent, max_queued)
         self._tails: dict[str, asyncio.Task[None]] = {}
         self._outstanding: set[asyncio.Task[None]] = set()
-        self._previous: dict[asyncio.Task[None], asyncio.Task[None]] = {}
-        self._closers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
-        self._flushers: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
+        self._previous: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
+        self._links: dict[asyncio.Future[Any], asyncio.Task[None]] = {}
+        self._closers: dict[asyncio.Task[Any], tuple[asyncio.Task[Any], ...]] = {}
+        self._flushers: dict[asyncio.Task[Any], tuple[asyncio.Task[Any], ...]] = {}
         self._skips = asyncio.Event()
+        self.unevaluated = _Unevaluated()
 
     def submit(
         self,
@@ -232,13 +397,15 @@ class AsyncPendingVerdicts:
         if self._slots is None:
             self._slots = asyncio.Semaphore(self._max_concurrent)
         verdict: asyncio.Future[_Verdict | None] = loop.create_future()
-        verdict.add_done_callback(_report if background else _retrieve)
+        verdict.add_done_callback(self.unevaluated.report if background else _retrieve)
         if not self._depths.enter(conversation, background):
             verdict.set_result(None)
             return verdict
         previous = self._tails.get(conversation) if conversation is not None else None
         link = loop.create_task(self._run(call, previous, verdict, background))
         self._outstanding.add(link)
+        self._links[verdict] = link
+        link.add_done_callback(lambda _done: self._links.pop(verdict, None))
         if previous is not None:
             self._previous[link] = previous
         if conversation is not None:
@@ -273,7 +440,7 @@ class AsyncPendingVerdicts:
             if verdict.done():
                 return
             SLOT.set(release)
-            _ASYNC_LINK.set(asyncio.current_task())
+            _join_async_links()
             sending = asyncio.ensure_future(call())
             verdict.add_done_callback(lambda done: sending.cancel() if done.cancelled() else None)
             try:
@@ -292,6 +459,23 @@ class AsyncPendingVerdicts:
         finally:
             release()
 
+    def track(self, decision: Awaitable[_Result], after: asyncio.Future[Any]) -> asyncio.Task[_Result]:
+        async def tracked() -> _Result:
+            _join_async_links()
+            return await decision
+
+        task = asyncio.ensure_future(tracked())
+        self._outstanding.add(task)
+        link = self._links.get(after)
+        if link is not None:
+            self._previous[task] = link
+        task.add_done_callback(self._untrack)
+        return task
+
+    def _untrack(self, done: asyncio.Task[Any]) -> None:
+        self._outstanding.discard(done)
+        self._previous.pop(done, None)
+
     def _finish(
         self, done: asyncio.Task[None], conversation: str | None, background: bool
     ) -> None:
@@ -303,7 +487,7 @@ class AsyncPendingVerdicts:
         _retrieve(done)
 
     def _skippable(
-        self, link: asyncio.Task[None] | None, skipped: set[asyncio.Task[None]]
+        self, link: asyncio.Task[None] | None, skipped: set[asyncio.Task[Any]]
     ) -> bool:
         while link is not None:
             if link in skipped:
@@ -311,15 +495,16 @@ class AsyncPendingVerdicts:
             link = self._previous.get(link)
         return False
 
-    def _excluded(self, inside: bool, closing: bool) -> set[asyncio.Task[None]]:
+    def _excluded(self, inside: bool, closing: bool) -> set[asyncio.Task[Any]]:
         if closing:
-            return set(self._closers.values())
-        return {*self._closers.values(), *self._flushers.values()} if inside else set()
+            held = list(self._closers.values())
+        else:
+            held = [*self._closers.values(), *self._flushers.values()] if inside else []
+        return {link for links in held for link in links}
 
-    def _active_link(self) -> asyncio.Task[None] | None:
-        # Child tasks created by a classification callback inherit its link.
-        link = _ASYNC_LINK.get()
-        return link if link in self._outstanding else None
+    def _active_links(self) -> tuple[asyncio.Task[Any], ...]:
+        # Child tasks created by a classification callback inherit its links.
+        return tuple(link for link in _ASYNC_LINKS.get() if link in self._outstanding)
 
     def skip(self, caller: asyncio.Task[Any] | None) -> asyncio.Task[Any] | None:
         """Exclude from the closing drain the work held open by a caller awaiting the close.
@@ -329,10 +514,10 @@ class AsyncPendingVerdicts:
         queued behind it from finishing. Pass the result to ``unskip`` when the
         caller stops waiting.
         """
-        link = self._active_link()
-        if caller is None or link is None:
+        links = self._active_links()
+        if caller is None or not links:
             return None
-        self._closers[caller] = link
+        self._closers[caller] = links
         self._skips.set()
         return caller
 
@@ -349,16 +534,16 @@ class AsyncPendingVerdicts:
         outside waits for all of them; the closing drain skips only callers
         that are awaiting the close.
         """
-        own = self._active_link() if caller is not None else None
-        if caller is not None and own is not None:
+        own = self._active_links() if caller is not None else ()
+        if caller is not None and own:
             self._flushers[caller] = own
             self._skips.set()
         try:
-            while waiting := {
-                link
-                for link in self._outstanding
-                if not self._skippable(link, self._excluded(own is not None, closing))
-            }:
+            while True:
+                excluded = self._excluded(bool(own), closing)
+                waiting = {link for link in self._outstanding if not self._skippable(link, excluded)}
+                if not waiting:
+                    return
                 self._skips.clear()
                 skipped = asyncio.ensure_future(self._skips.wait())
                 try:
@@ -366,7 +551,7 @@ class AsyncPendingVerdicts:
                 finally:
                     skipped.cancel()
         finally:
-            if caller is not None and own is not None:
+            if caller is not None and own:
                 self._flushers.pop(caller, None)
 
 
@@ -390,6 +575,31 @@ async def race(
         result = await running
         verdict = await verdict_task
         return verdict, None if stops(verdict) else result
+    finally:
+        verdict_task.cancel()
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+async def decide_beside(
+    pending: Awaitable[_Verdict],
+    operation: Awaitable[_Result],
+    decide: Callable[[_Verdict, Callable[[], Awaitable[_Result]]], Awaitable[_Result]],
+) -> _Result:
+    """Run an operation beside the verdict that decides its result.
+
+    ``decide`` receives the verdict and a ``join`` that awaits the operation. It
+    resolves with the operation's result, by calling ``join``, or with a
+    replacement. An operation that is not joined, or either side failing,
+    cancels the operation, which is awaited so its cleanup finishes.
+    """
+    verdict_task = asyncio.ensure_future(pending)
+    running = asyncio.ensure_future(operation)
+    try:
+        await asyncio.wait({verdict_task, running}, return_when=asyncio.FIRST_COMPLETED)
+        if running.done() and not verdict_task.done():
+            running.result()
+        return await decide(await verdict_task, lambda: running)
     finally:
         verdict_task.cancel()
         running.cancel()
@@ -434,9 +644,11 @@ class Deferred:
             else:
                 self._scopes.pop(scope, None)
 
-    def take(self, scope: str) -> list[Any]:
+    def abandon(self, scope: str) -> None:
         with self._lock:
-            return self._scopes.pop(scope, [])
+            abandoned = self._scopes.pop(scope, [])
+        for pending in abandoned:
+            pending.cancel()
 
     def verdicts(self) -> list[Any]:
         """Every verdict held for any execution."""

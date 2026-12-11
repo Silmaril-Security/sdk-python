@@ -7,7 +7,7 @@ import hashlib
 import inspect
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from operator import itemgetter
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -15,11 +15,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
-import requests
 from wire import (
     V1_URL,
     V2_URL,
-    RecordingAdapter,
+    connect,
     decision,
     governance_block,
     model_block,
@@ -55,64 +54,10 @@ MODEL_BLOCK_V1 = v1(
     primary_outcome="secret_exposure",
     outcome_scores={"secret_exposure": 0.75},
 )
-MODEL_BLOCK = BlockResult(action="block", source="model", outcome="secret_exposure")
+MODEL_BLOCK = BlockResult(
+    action="block", source="model", outcome="secret_exposure", outcomes=("secret_exposure",)
+)
 KINDS = ["sync", "async"]
-
-
-@dataclass
-class Runtime:
-    client: Firewall | AsyncFirewall = field(init=False)
-    urls: list[str] = field(default_factory=list)
-    payloads: list[dict[str, Any]] = field(default_factory=list)
-    api_keys: list[str] = field(default_factory=list)
-
-    def record(self, url: str, body: bytes, api_key: str) -> None:
-        self.urls.append(url)
-        self.payloads.append(json.loads(body))
-        self.api_keys.append(api_key)
-
-    async def call(self, method: str, *args: Any, **options: Any) -> Any:
-        outcome = getattr(self.client, method)(*args, **options)
-        return await outcome if inspect.isawaitable(outcome) else outcome
-
-
-class RuntimeAdapter(RecordingAdapter):
-    def __init__(self, responses: list[tuple[int, Any]], runtime: Runtime) -> None:
-        super().__init__(responses)
-        self.runtime = runtime
-
-    def send(self, request: requests.PreparedRequest, **options: Any) -> requests.Response:
-        self.runtime.record(request.url, request.body, request.headers["x-api-key"])
-        return super().send(request, **options)
-
-
-def connect(
-    kind: str,
-    responses: list[tuple[int, Any]],
-    *,
-    api_url: str = V1_URL,
-    **options: Any,
-) -> Runtime:
-    runtime = Runtime()
-    options = {"api_key": "sk-contract", "api_url": api_url, "max_retries": 0, **options}
-    if kind == "sync":
-        session = requests.Session()
-        adapter = RuntimeAdapter(responses, runtime)
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
-        runtime.client = Firewall(session=session, **options)
-        return runtime
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        runtime.record(str(request.url), request.content, request.headers["x-api-key"])
-        status, body = responses.pop(0)
-        content = {"text": body} if isinstance(body, str) else {"json": body}
-        return httpx.Response(status, request=request, **content)
-
-    runtime.client = AsyncFirewall(
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)), **options
-    )
-    return runtime
 
 
 def expected_governance(governance: dict[str, Any] | None) -> GovernanceDecision | None:
@@ -138,6 +83,7 @@ def expected_results(body: dict[str, Any], **carried: Any) -> list[BlockResult]:
             governance=expected_governance(item["governance"]),
             model_id=item["model_id"],
             review=body.get("review"),
+            outcomes=None if item["outcomes"] is None else tuple(item["outcomes"]),
             **carried,
         )
         for item in body["results"]
@@ -493,7 +439,7 @@ async def test_adapted_governance_block_names_its_source(kind):
 def test_version_1_block_the_model_did_not_make_adapts_to_a_governance_block(governance):
     body = v1("MALICIOUS", model_prediction="BENIGN", governance=governance)
 
-    assert adapt_v1_response(body) == results(governance_block(governance))
+    assert adapt_v1_response(body) == results({**governance_block(governance), "outcomes": None})
 
 
 @pytest.mark.asyncio
@@ -512,8 +458,10 @@ async def test_adapted_result_never_allows_what_version_1_blocked(kind):
 
 @pytest.mark.parametrize("model_id", ["silmaril-cascade-1-6", None])
 def test_version_1_model_id_carries_over(model_id):
-    assert adapt_v1_response(v1(model_id=model_id)) == results(decision(model_id=model_id))
-    assert adapt_v1_response(v1()) == results(decision())
+    assert adapt_v1_response(v1(model_id=model_id)) == results(
+        decision(model_id=model_id, outcomes=None)
+    )
+    assert adapt_v1_response(v1()) == results(decision(outcomes=None))
 
 
 @pytest.mark.asyncio
@@ -544,7 +492,7 @@ def test_version_1_allow_carries_no_source_or_outcome():
         outcome_scores={"secret_exposure": 0.75},
     )
 
-    assert adapt_v1_response(body) == results(decision())
+    assert adapt_v1_response(body) == results(decision(outcomes=None))
 
 
 @pytest.mark.asyncio

@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, Literal
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal, NoReturn, TypedDict
 
+from silmaril_security.sdk.exceptions import FirewallBlockedException
 from silmaril_security.sdk.hooks import HookLabel
 from silmaril_security.sdk.outcomes import HarmfulOutcomeValue
 
@@ -60,10 +61,69 @@ class BlockResult:
     model_id: str | None = None
     review: ReviewLevel | None = None
     mode: FirewallMode | None = None
+    outcomes: tuple[str, ...] | None = None
+    """Every outcome that triggered. None when none did, or when the deployment reports none."""
 
     @property
     def blocked(self) -> bool:
         return self.action != "allow"
+
+
+@dataclass(frozen=True)
+class OutcomeContext:
+    """What an outcome handler sees about the event that triggered its outcome."""
+
+    outcome: str
+    result: BlockResult
+    text: str
+    hook: HookLabel | None = None
+    tool_name: str | None = None
+    tool_input: Any = None
+    metadata: ClassificationMetadata | None = None
+    _block: Callable[[], NoReturn] | None = field(default=None, repr=False, compare=False)
+    _respond: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
+
+    def block(self) -> NoReturn:
+        """Raise the `FirewallBlockedException` a rule without a handler raises."""
+        if self._block is not None:
+            self._block()
+        raise FirewallBlockedException(
+            prompt_text=self.text,
+            hook=self.hook or HookLabel.UNKNOWN,
+            tool_name=self.tool_name,
+            result=self.result,
+        )
+
+    def respond(self, content: Any) -> Any:
+        """The reply that replaces the protected call's result.
+
+        An adapter's native reply or tool denial, and elsewhere, as in
+        ``protect()``, the content itself. A bare LangChain callback handler
+        cannot reply, so there it blocks.
+        """
+        return content if self._respond is None else self._respond(content)
+
+
+OutcomeHandler = Callable[[OutcomeContext, Callable[..., Any]], Any]
+"""Runs when its outcome triggers in Block mode.
+
+``call_next()`` continues to the next triggered outcome and finally the protected
+call. Returning without calling it replaces the result, and a raised exception
+reaches the caller unchanged. `AsyncFirewall` accepts ``async def`` handlers.
+"""
+
+
+class OutcomeRule(TypedDict, total=False):
+    prompt: str
+    """What a custom outcome means. A rule without one handles the built-in outcome of its slug."""
+    hooks: Iterable[HookLabel | str]
+    """Limits the rule to calls with one of these hooks."""
+    handler: OutcomeHandler
+    """Defaults to blocking."""
+
+
+Outcomes = Mapping[str, "str | OutcomeRule"]
+"""Outcome rules by slug, in declaration order. A string is shorthand for ``{"prompt": ...}``."""
 
 
 @dataclass(frozen=True, init=False)

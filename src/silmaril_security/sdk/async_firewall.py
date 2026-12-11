@@ -8,32 +8,46 @@ import asyncio
 import inspect
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+import warnings
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import uuid4
 
-from silmaril_security.sdk._classify_contract import ClassifyRoute, is_fallback_status
+from silmaril_security.sdk._classify_contract import (
+    ClassifyRoute,
+    is_fallback_status,
+    is_missing_route,
+)
 from silmaril_security.sdk._pending import (
     DEFAULT_MAX_CONCURRENT,
     DEFAULT_MAX_QUEUED,
     QUEUED,
     AsyncPendingVerdicts,
     conversation_id,
-    race,
+    decide_beside,
     release_slot,
     snapshot,
     validate_limits,
+)
+from silmaril_security.sdk._rules import (
+    OutcomeLayers,
+    merge_outcomes,
+    run_handlers_async,
+    snapshot_outcomes,
+    wire_outcomes,
 )
 from silmaril_security.sdk._verdicts import VerdictCache
 from silmaril_security.sdk.exceptions import (
     BatchFirewallBlockedException,
     FirewallBlockedException,
+    OutcomesCompatibilityError,
     SilmarilApiError,
 )
 from silmaril_security.sdk.firewall import (
+    _BATCH_DEPRECATION,
     _MAX_BACKOFF_SECONDS,
     _MAX_ERROR_BODY_BYTES,
     _RETRYABLE_STATUS_CODES,
@@ -45,13 +59,14 @@ from silmaril_security.sdk.firewall import (
     _effective_review,
     _enforces,
     _new_classify_event,
+    _refused_outcomes,
     _retry_after_seconds,
     _retry_budget,
     _single_payload,
     _validate_mode,
     _validate_review,
 )
-from silmaril_security.sdk.hooks import HookLabel
+from silmaril_security.sdk.hooks import HookLabel, normalize_hook_label
 from silmaril_security.sdk.types import (
     BlockedBatchItem,
     BlockResult,
@@ -59,6 +74,8 @@ from silmaril_security.sdk.types import (
     ClassifyEvent,
     FirewallMode,
     GovernanceContext,
+    OutcomeContext,
+    Outcomes,
     ReviewLevel,
 )
 
@@ -100,7 +117,7 @@ async def _aread_capped_error_body(
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
-class AsyncFirewall:
+class AsyncFirewall(OutcomeLayers):
     """Async client for the Silmaril Firewall classify API."""
 
     def __init__(
@@ -117,6 +134,7 @@ class AsyncFirewall:
         max_retries: int = DEFAULT_MAX_RETRIES,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         max_queued: int = DEFAULT_MAX_QUEUED,
+        outcomes: Outcomes | None = None,
     ) -> None:
         try:
             import httpx
@@ -163,6 +181,8 @@ class AsyncFirewall:
         self._close_task: asyncio.Task[None] | None = None
         self._pending = AsyncPendingVerdicts(max_concurrent, max_queued)
         self._verdicts = VerdictCache()
+        self._outcomes = snapshot_outcomes(outcomes)
+        merge_outcomes(self._outcomes)
 
     async def __aenter__(self) -> AsyncFirewall:
         self._ensure_client()
@@ -251,31 +271,91 @@ class AsyncFirewall:
         shadow_mode: bool | None = None,
         review: ReviewLevel | None = None,
         request_id: str | None = None,
+        outcomes: Outcomes | None = None,
     ) -> BlockResult:
-        """Classify one text without blocking the event loop."""
-        request_id_value = request_id or str(uuid4())
-        requested_mode = self._effective_mode(mode, shadow_mode)
-        requested_review = self._effective_review(review)
+        """Classify one text without blocking the event loop.
+
+        ``outcomes`` are added to the client's. Their prompts are sent and no
+        handler runs: a block in Block mode raises.
+        """
+        event = await self._classified(
+            text,
+            hook=hook,
+            tool_name=tool_name,
+            metadata=metadata,
+            governance=governance,
+            mode=mode,
+            shadow_mode=shadow_mode,
+            review=review,
+            request_id=request_id,
+            outcomes=outcomes,
+        )
+        if event.blocked and event.mode == "block":
+            raise FirewallBlockedException(
+                prompt_text=text,
+                hook=event.hook,
+                tool_name=tool_name,
+                result=event.result,
+            )
+        return event.result
+
+    async def _verdict(self, text: str, **request: Any) -> BlockResult:
+        """Classify one text and report it to ``on_classify`` without enforcing the decision."""
+        return (await self._classified(text, **request)).result
+
+    async def _classified(
+        self,
+        text: str,
+        *,
+        hook: HookLabel | str | None = None,
+        tool_name: str | None = None,
+        metadata: ClassificationMetadata | None = None,
+        governance: GovernanceContext | None = None,
+        mode: FirewallMode | None = None,
+        shadow_mode: bool | None = None,
+        review: ReviewLevel | None = None,
+        request_id: str | None = None,
+        outcomes: Outcomes | None = None,
+    ) -> ClassifyEvent:
         result = await self._classify_raw(
             text,
             hook=hook,
             tool_name=tool_name,
             metadata=metadata,
             governance=governance,
-            request_id=request_id_value,
-            mode=requested_mode,
-            review=requested_review,
+            request_id=request_id or str(uuid4()),
+            mode=self._effective_mode(mode, shadow_mode),
+            review=self._effective_review(review),
+            outcomes=wire_outcomes(self._rules(hook, outcomes)),
         )
         event = _new_classify_event(text=text, hook=hook, tool_name=tool_name, result=result)
         await self._fire_on_classify(event)
-        if event.blocked and event.mode == "block":
-            raise FirewallBlockedException(
-                prompt_text=text,
-                hook=event.hook,
-                tool_name=tool_name,
+        return event
+
+    async def _enforce(
+        self,
+        result: BlockResult,
+        *,
+        text: str,
+        proceed: Callable[[], Awaitable[Any]],
+        hook: HookLabel | str | None = None,
+        tool_name: str | None = None,
+        metadata: ClassificationMetadata | None = None,
+        outcomes: Outcomes | None = None,
+    ) -> Any:
+        """Enforce one verdict: run the handlers of the outcomes it triggered, ending in ``proceed``."""
+        return await run_handlers_async(
+            self._rules(hook, outcomes),
+            OutcomeContext(
+                outcome="",
                 result=result,
-            )
-        return result
+                text=text,
+                hook=normalize_hook_label(hook) if hook is not None else None,
+                tool_name=tool_name,
+                metadata=metadata,
+            ),
+            proceed,
+        )
 
     async def classify_batch(
         self,
@@ -292,15 +372,23 @@ class AsyncFirewall:
     ) -> list[BlockResult]:
         """Classify independent texts in one async request.
 
+        .. deprecated:: 1.1.0
+            Send one ``classify()`` per input. A batch cannot carry custom outcomes.
+
         A ``None`` entry in ``hooks`` uses the API default for that item.
         """
+        warnings.warn(_BATCH_DEPRECATION, DeprecationWarning, stacklevel=2)
+        sent_hooks = list(hooks) if hooks is not None else None
+        if any(wire_outcomes(self._rules(hook)) is not None for hook in (sent_hooks or [None])):
+            raise OutcomesCompatibilityError(
+                "classify_batch() cannot send custom outcomes; send one classify() per input"
+            )
         request_id_value = request_id or str(uuid4())
         requested_mode = self._effective_mode(mode, shadow_mode)
         requested_review = self._effective_review(review)
         # Results must describe the request that was sent, so the inputs are
         # snapshotted before the caller can mutate them during the await.
         sent_texts = list(texts)
-        sent_hooks = list(hooks) if hooks is not None else None
         sent_tool_names = list(tool_names) if tool_names is not None else None
         results = await self._classify_batch_raw(
             sent_texts,
@@ -350,11 +438,22 @@ class AsyncFirewall:
         review: ReviewLevel | None = None,
         request_id: str | None = None,
         output: Callable[[_Result], str] | None = None,
+        outcomes: Outcomes | None = None,
     ) -> _Result:
-        """Run an operation while its input is classified and withhold a blocked result."""
+        """Run an operation while its input is classified and withhold a blocked result.
+
+        In Block mode each triggered outcome's handler runs in dispatch order. One
+        that returns a value without joining the operation replaces the result and
+        cancels it; one that returns nothing without calling ``call_next()`` keeps
+        the block.
+        """
         self._check_client_lifecycle()
         metadata = snapshot(metadata)
-        classify = partial(self.classify, metadata=metadata, mode=mode, review=review)
+        outcomes = snapshot_outcomes(outcomes)
+        self._rules(hook, outcomes)
+        classify = partial(
+            self._verdict, metadata=metadata, mode=mode, review=review, outcomes=outcomes
+        )
         conversation = conversation_id(metadata)
         enforcing = _enforces(self._effective_mode(mode, None))
         pending = self._pending.submit(
@@ -383,12 +482,44 @@ class AsyncFirewall:
         except BaseException:
             pending.cancel()
             raise
-        _, result = await race(pending, running)
-        if output is not None:
-            await self._pending.submit(
-                partial(classify, output(result), hook=HookLabel.LLM_OUTPUT), conversation
+        joined: list[_Result] = []
+
+        async def decide(verdict: BlockResult, join: Callable[[], Awaitable[_Result]]) -> Any:
+            async def proceed() -> _Result:
+                joined.append(await join())
+                return joined[0]
+
+            return await self._enforce(
+                verdict,
+                text=text,
+                proceed=proceed,
+                hook=hook,
+                tool_name=tool_name,
+                metadata=metadata,
+                outcomes=outcomes,
             )
-        return result
+
+        enforced = await decide_beside(pending, running, decide)
+        if not joined or output is None:
+            return cast(_Result, enforced)
+        generated = output(enforced)
+
+        async def keep() -> Any:
+            return enforced
+
+        return cast(
+            _Result,
+            await self._enforce(
+                await self._pending.submit(
+                    partial(classify, generated, hook=HookLabel.LLM_OUTPUT), conversation
+                ),
+                text=generated,
+                proceed=keep,
+                hook=HookLabel.LLM_OUTPUT,
+                metadata=metadata,
+                outcomes=outcomes,
+            ),
+        )
 
     async def flush(self) -> None:
         """Wait for every check queued on this client, foreground or background.
@@ -396,8 +527,11 @@ class AsyncFirewall:
         ``protect()`` and the parallel or background checks of framework handlers
         are queued. Direct ``classify()`` and ``classify_batch()`` calls are not,
         and the operation that ``protect()`` runs is not awaited.
+        Raises `OutcomesCompatibilityError` when a background check's custom
+        outcomes were not evaluated while this flush waited.
         """
-        await self._pending.drain(asyncio.current_task())
+        with self._pending.unevaluated.flushing():
+            await self._pending.drain(asyncio.current_task())
 
     def as_async_langchain_handler(self, **options: Any) -> Any:
         """Create an asynchronous LangChain callback handler sharing this client."""
@@ -416,6 +550,7 @@ class AsyncFirewall:
         request_id: str,
         mode: FirewallMode | None = None,
         review: ReviewLevel | None = None,
+        outcomes: Mapping[str, str] | None = None,
     ) -> BlockResult:
         requested_review = self._effective_review(review)
         payload = _single_payload(
@@ -427,6 +562,7 @@ class AsyncFirewall:
             request_id=request_id,
             mode=mode,
             review=requested_review,
+            outcomes=outcomes,
         )
         return (await self._decide(payload, expected_length=1, mode=mode, review=requested_review))[
             0
@@ -467,22 +603,52 @@ class AsyncFirewall:
         mode: FirewallMode | None,
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
-        decode = partial(_block_results, expected_length=expected_length, mode=mode, review=review)
+        try:
+            return await self._answer(
+                payload, expected_length=expected_length, mode=mode, review=review
+            )
+        except SilmarilApiError as error:
+            refused = _refused_outcomes(payload, error)
+            if refused is None:
+                raise
+            raise refused from error
+
+    async def _answer(
+        self,
+        payload: dict[str, Any],
+        *,
+        expected_length: int,
+        mode: FirewallMode | None,
+        review: ReviewLevel | None,
+    ) -> list[BlockResult]:
+        outcomes_sent = "outcomes" in payload
+        decode = partial(
+            _block_results,
+            expected_length=expected_length,
+            mode=mode,
+            review=review,
+            outcomes_sent=outcomes_sent,
+        )
         client = self._ensure_client()
         scope = _RequestScope()
         reset_scope = self._request_scopes.set((*self._request_scopes.get(), scope))
         self._begin_request()
         try:
+            version2 = outcomes_sent or not self._route.legacy
             request = self._build_request(
                 client,
-                self._route.v1_url if self._route.legacy else self._route.v2_url,
+                self._route.v2_url if version2 else self._route.v1_url,
                 json=payload,
             )
-            if not self._route.legacy:
+            if version2:
                 try:
                     return decode(await self._post_json(client, request))
                 except SilmarilApiError as error:
-                    if not is_fallback_status(error.status):
+                    if outcomes_sent and is_missing_route(error.status, error.body):
+                        raise OutcomesCompatibilityError(
+                            f"version 2 of the classify API answered HTTP {error.status}"
+                        ) from error
+                    if outcomes_sent or not is_fallback_status(error.status):
                         raise
                 request = self._build_request(client, self._route.v1_url, content=request.content)
             results = decode(await self._post_json(client, request))
