@@ -19,33 +19,22 @@ ROOT = Path(__file__).resolve().parents[2]
 
 STUBS = """
 git() {
-  [[ "$*" == 'ls-remote --exit-code --tags origin refs/tags/v1.2.3' ]] || return 99
+  [[ "$*" == "ls-remote --exit-code --tags origin refs/tags/$TAG" ]] || return 99
   return "$TAG_STATUS"
 }
-node() {
-  echo 1.2.3
-}
 python() {
-  cat >/dev/null
   if [[ "$#" == 1 ]]; then
-    echo 1.2.3
+    command python3 "$@"
   else
+    cat >/dev/null
     echo "$REGISTRY_STATUS"
   fi
-}
-npm() {
-  [[ "$*" == 'view @silmaril-security/sdk@1.2.3 version --json' ]] || return 99
-  case "$REGISTRY_STATUS" in
-    200) echo '"1.2.3"' ;;
-    404) echo E404 >&2; return 1 ;;
-    *) echo E503 >&2; return 1 ;;
-  esac
 }
 gh() {
   if [[ "$*" == "api --include repos/$GITHUB_REPOSITORY/releases/tags/$TAG" ]]; then
     echo "HTTP/2.0 $RELEASE_STATUS stub"
     [[ "$RELEASE_STATUS" == 200 ]]
-  elif [[ "$*" == "release create $TAG --verify-tag --title $TAG --notes Release $TAG" ]]; then
+  elif [[ "$*" == "release create $TAG --verify-tag --title $TAG --notes Release $TAG --prerelease=$PRERELEASE" ]]; then
     touch "$RUNNER_TEMP/create-attempted"
     [[ "$TAG_STATUS" == 0 ]] || return 1
     touch "$RUNNER_TEMP/release-created"
@@ -62,19 +51,21 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.plan = next(step["run"] for step in jobs["plan"]["steps"] if step.get("id") == "plan")
         self.release = next(step["run"] for step in jobs["github_release"]["steps"] if "run" in step)
 
-    def run_step(self, step, workdir, *, tag, registry=200, release=200):
+    def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3", prerelease=False):
+        (workdir / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n')
         env = {
             **os.environ,
             "GITHUB_OUTPUT": str(workdir / "output"),
             "GITHUB_REPOSITORY": "example/sdk",
             "RUNNER_TEMP": str(workdir),
-            "TAG": "v1.2.3",
+            "TAG": f"v{version}",
+            "PRERELEASE": str(prerelease).lower(),
             "TAG_STATUS": str(tag),
             "REGISTRY_STATUS": str(registry),
             "RELEASE_STATUS": str(release),
         }
         return subprocess.run(
-            ["bash", "-c", STUBS + step], cwd=ROOT, env=env,
+            ["bash", "-c", STUBS + step], cwd=workdir, env=env,
             text=True, capture_output=True, check=False,
         )
 
@@ -100,7 +91,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     "reconcile_release": reconcile,
                     "version": "1.2.3",
                     "tag": "v1.2.3",
+                    "prerelease": "false",
                 })
+
+    def test_plan_and_release_preserve_prerelease_tag_spellings(self):
+        for version in ("1.2.3_rc1", "1.2.3-rc1", "1.2.3rc1", "1.2.3.dev1"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                plan = self.run_step(self.plan, workdir, tag=0, version=version)
+                self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+                outputs = dict(line.split("=", 1) for line in (workdir / "output").read_text().splitlines())
+                self.assertEqual(outputs["reconcile_release"], "true")
+                self.assertEqual(outputs["tag"], f"v{version}")
+                self.assertEqual(outputs["prerelease"], "true")
+                release = self.run_step(
+                    self.release, workdir, tag=0, release=404, version=version, prerelease=True
+                )
+                self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
+                self.assertTrue((workdir / "release-created").exists())
 
     def test_pypi_reconciliation_requires_both_available_distributions(self):
         _, present, source = self.plan.partition("status=\"$(python - \"$version\" <<'PY'\n")
