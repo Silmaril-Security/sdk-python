@@ -22,6 +22,7 @@ jobs:
       reconcile_release: ${{ steps.plan.outputs.reconcile_release }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,19 +59,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          version="$(python - <<'PY'
+          version_info="$(python - <<'PY'
           import tomllib
 
+          from packaging.version import Version
+
           with open("pyproject.toml", "rb") as f:
-              print(tomllib.load(f)["project"]["version"])
+              version = tomllib.load(f)["project"]["version"].strip()
+          # Keep the source spelling for Git tags that have already been issued.
+          print(version, str(Version(version).is_prerelease).lower(), sep="\t")
           PY
           )"
+          IFS=$'\t' read -r version prerelease <<< "$version_info"
           tag="v${version}"
-
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.-]+)?$ ]]; then
-            echo "::error::Invalid package version: $version"
-            exit 1
-          fi
 
           if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
             tag_exists=true
@@ -145,6 +146,7 @@ jobs:
             echo "reconcile_release=${reconcile_release}"
             echo "version=${version}"
             echo "tag=${tag}"
+            echo "prerelease=${prerelease}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Record docs-only customer acceptance skip
@@ -262,12 +264,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
         run: |
           set -euo pipefail
           if response=$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1); then
             echo "Release $TAG already exists; skipping."
           elif [[ "$response" =~ ^HTTP/[0-9.]+[[:space:]]404[[:space:]] ]]; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Release $TAG"
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Release $TAG" \
+              --prerelease="$PRERELEASE"
           else
             echo "::error::Could not check GitHub release $TAG."
             printf '%s\n' "$response" >&2
