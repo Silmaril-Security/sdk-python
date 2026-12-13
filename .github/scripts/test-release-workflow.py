@@ -6,6 +6,7 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -93,6 +94,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     "tag": "v1.2.3",
                     "prerelease": "false",
                 })
+
+    def test_package_gate_requires_notes_for_the_candidate(self):
+        gate = runpy.run_path(str(ROOT / ".github/scripts/check-package-version.py"))
+        require_notes = gate["require_release_notes"]
+        version = gate["Version"]("1.0.10rc1")
+        require_notes("## 1.0.10-rc1\n\n- Fix the client.\n", version)
+        previous = "## 1.0.9\n\n- Older notes.\n"
+        for text in (previous, "## 1.0.10rc1\n\n" + previous):
+            with self.assertRaisesRegex(SystemExit, "Add release notes"):
+                require_notes(text, version)
 
     def test_local_versions_are_rejected_before_publication(self):
         with tempfile.TemporaryDirectory() as temp:

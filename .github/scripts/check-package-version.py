@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tomllib
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 
 MANIFEST = "pyproject.toml"
@@ -31,6 +31,19 @@ def version_at(revision):
     return parsed
 
 
+def require_release_notes(changelog, version):
+    # Compare PEP 440 versions so the source tag spelling can be preserved.
+    for section in ("\n" + changelog).split("\n## ")[1:]:
+        heading, _, notes = section.partition("\n")
+        try:
+            documented = Version(heading.strip())
+        except InvalidVersion:
+            continue
+        if documented == version and notes.strip():
+            return
+    raise SystemExit(f"Add release notes under '## {version}' in CHANGELOG.md")
+
+
 def main(base, candidate):
     diff = subprocess.run(
         ["git", "diff", "--quiet", "--no-renames", base, candidate, "--", *PACKAGE_INPUTS]
@@ -40,9 +53,14 @@ def main(base, candidate):
         return
     if diff.returncode != 1:
         diff.check_returncode()
-    if version_at(candidate) <= version_at(base):
+    proposed = version_at(candidate)
+    if proposed <= version_at(base):
         raise SystemExit(f"Package inputs changed. Increase the version in {MANIFEST} in this PR.")
-    print("Package version increased.")
+    changelog = subprocess.check_output(
+        ["git", "show", f"{candidate}:CHANGELOG.md"], text=True
+    )
+    require_release_notes(changelog, proposed)
+    print("Package version increased and release notes are present.")
 
 
 if __name__ == "__main__":
