@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.10
+
+- Document the changes shipped in 1.0.9.
+
+## 1.0.9
+
+- Prevent closing an async Firewall client from an active classification or one
+  of its child tasks while still allowing those tasks to close it after the
+  classification returns.
+- Require both the wheel and source distribution when reconciling an existing
+  PyPI release.
+
 ## 1.0.8
 
 - Honor a retryable response's `Retry-After` header in the async client even if
