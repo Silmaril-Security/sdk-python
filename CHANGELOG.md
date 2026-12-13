@@ -2,7 +2,7 @@
 
 ## 1.0.10
 
-- Document the changes shipped in 1.0.9.
+- Document the changes shipped in 1.0.9 and pin its nullable batch hook types in the installation example.
 
 ## 1.0.9
 

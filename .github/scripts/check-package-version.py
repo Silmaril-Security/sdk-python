@@ -25,7 +25,10 @@ def version_at(revision):
         ["git", "show", f"{revision}:{MANIFEST}"], text=True
     )
     value = tomllib.loads(manifest)["project"]["version"]
-    return Version(value)
+    parsed = Version(value)
+    if parsed.local is not None:
+        raise SystemExit("PyPI does not accept local versions")
+    return parsed
 
 
 def main(base, candidate):

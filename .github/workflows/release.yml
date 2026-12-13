@@ -66,8 +66,11 @@ jobs:
 
           with open("pyproject.toml", "rb") as f:
               version = tomllib.load(f)["project"]["version"].strip()
+          parsed = Version(version)
+          if parsed.local is not None:
+              raise SystemExit("PyPI does not accept local versions")
           # Keep the source spelling for Git tags that have already been issued.
-          print(version, str(Version(version).is_prerelease).lower(), sep="\t")
+          print(version, str(parsed.is_prerelease).lower(), sep="\t")
           PY
           )"
           IFS=$'\t' read -r version prerelease <<< "$version_info"

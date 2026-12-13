@@ -94,6 +94,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     "prerelease": "false",
                 })
 
+    def test_local_versions_are_rejected_before_publication(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.run_step(self.plan, Path(temp), tag=2, registry=404, version="1.0.10+build.1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("PyPI does not accept local versions", result.stderr)
+            self.assertFalse((Path(temp) / "output").exists())
+
     def test_plan_and_release_preserve_prerelease_tag_spellings(self):
         for version in ("1.2.3_rc1", "1.2.3-rc1", "1.2.3rc1", "1.2.3.dev1"):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as temp:
