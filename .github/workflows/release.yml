@@ -95,6 +95,7 @@ jobs:
               echo "::error::PyPI version $version is incomplete. Rerun failed jobs on the original release workflow so it can resume with the qualified artifacts. If that run or its artifacts are unavailable, use a new version."
               exit 1
               ;;
+            *) echo "::error::Unexpected registry status: $status"; exit 1 ;;
           esac
 
           reconcile_release=false
