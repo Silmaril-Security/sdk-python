@@ -95,3 +95,12 @@ project or organization trusted-publisher configuration before retrying.
 Do not move, delete, or reuse release tags. If a tag exists but the matching
 PyPI package was never published, recover by bumping to the next patch version
 and documenting the skipped package version in `CHANGELOG.md`.
+
+
+If an upload stops after publishing one distribution, rerun failed jobs on the
+original **Main qualification and release** run. The publish job uses that
+run's qualified `python-dist` artifact, verifies any existing PyPI file's
+digest, and uploads only missing files. It verifies both files before allowing
+the tag job to run. If the original run cannot be retried or its artifact
+expired, bump the package version and record the incomplete version in
+`CHANGELOG.md`. A fresh run cannot reuse bytes from an incomplete release.

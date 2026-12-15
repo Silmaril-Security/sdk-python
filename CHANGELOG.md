@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.11
+
+- Keep a failed async HTTP transport shutdown visible on later calls to `aclose()`.
+- Recover interrupted PyPI uploads by retrying with the original qualified distributions.
+
 ## 1.0.10
 
 - Document the changes shipped in 1.0.9 and pin its nullable batch hook types in the installation example.

@@ -2,6 +2,7 @@
 """Exercise release decisions with local stubs for Git and the registries."""
 
 from contextlib import redirect_stdout
+import hashlib
 from io import BytesIO, StringIO
 import json
 import os
@@ -26,9 +27,11 @@ git() {
 python() {
   if [[ "$#" == 1 ]]; then
     command python3 "$@"
-  else
-    cat >/dev/null
+  elif [[ "$*" == "scripts/pypi_release_files.py status "* ]]; then
+    [[ "$REGISTRY_STATUS" != failed ]] || return 1
     echo "$REGISTRY_STATUS"
+  else
+    return 99
   fi
 }
 gh() {
@@ -52,7 +55,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.plan = next(step["run"] for step in jobs["plan"]["steps"] if step.get("id") == "plan")
         self.release = next(step["run"] for step in jobs["github_release"]["steps"] if "run" in step)
 
-    def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3", prerelease=False):
+    def run_step(self, step, workdir, *, tag, registry="complete", release=200, version="1.2.3", prerelease=False):
         (workdir / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n')
         env = {
             **os.environ,
@@ -72,12 +75,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_plan_distinguishes_missing_versions_from_lookup_failures(self):
         cases = [
-            (0, 200, 0, "false", "true"),
-            (2, 404, 0, "true", "false"),
-            (0, 404, 1, None, None),
-            (2, 200, 1, None, None),
-            (128, 404, 128, None, None),
-            (2, 503, 1, None, None),
+            (0, "complete", 0, "false", "true"),
+            (2, "missing", 0, "true", "false"),
+            (0, "missing", 1, None, None),
+            (2, "complete", 1, None, None),
+            (128, "missing", 128, None, None),
+            (2, "failed", 1, None, None),
+            (2, "invalid", 1, None, None),
+            (0, "partial", 1, None, None),
+            (2, "partial", 1, None, None),
         ]
         for tag, registry, exit_code, should_release, reconcile in cases:
             with self.subTest(tag=tag, registry=registry), tempfile.TemporaryDirectory() as temp:
@@ -86,6 +92,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
                 if exit_code:
                     self.assertFalse(output.exists())
+                    if registry == "partial" and tag in (0, 2):
+                        self.assertIn("Rerun failed jobs on the original release workflow", result.stdout)
                     continue
                 self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), {
                     "should_release": should_release,
@@ -107,7 +115,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_local_versions_are_rejected_before_publication(self):
         with tempfile.TemporaryDirectory() as temp:
-            result = self.run_step(self.plan, Path(temp), tag=2, registry=404, version="1.0.10+build.1")
+            result = self.run_step(self.plan, Path(temp), tag=2, registry="missing", version="1.0.10+build.1")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("PyPI does not accept local versions", result.stderr)
             self.assertFalse((Path(temp) / "output").exists())
@@ -128,56 +136,62 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
                 self.assertTrue((workdir / "release-created").exists())
 
+    def run_registry_tool(self, args, urls):
+        script = ROOT / "scripts/pypi_release_files.py"
+        response = BytesIO(json.dumps({"urls": urls}).encode())
+        with (
+            patch.object(sys, "argv", [str(script), *args]),
+            patch.object(request, "urlopen", return_value=response) as urlopen,
+            redirect_stdout(StringIO()) as output,
+        ):
+            runpy.run_path(str(script), run_name="__main__")
+        urlopen.assert_called_once()
+        return output.getvalue(), urlopen.call_args.args[0].full_url
+
     def test_pypi_reconciliation_requires_both_available_distributions(self):
-        _, present, source = self.plan.partition("status=\"$(python - \"$version\" <<'PY'\n")
-        self.assertTrue(present)
-        script, terminator, _ = source.partition("\nPY\n")
-        self.assertTrue(terminator)
         wheel = {"filename": "silmaril_security_sdk-1.2.3-py3-none-any.whl"}
         sdist = {"filename": "silmaril_security_sdk-1.2.3.tar.gz"}
         cases = [
-            ([wheel, sdist], None),
-            ([wheel], sdist),
-            ([sdist], wheel),
-            ([wheel, sdist | {"yanked": True}], sdist),
-            ([wheel | {"yanked": True}, sdist], wheel),
+            ([wheel, sdist], "complete"),
+            ([wheel], "partial"),
+            ([sdist], "partial"),
+            ([wheel, sdist | {"yanked": True}], "partial"),
+            ([wheel | {"yanked": True}, sdist], "partial"),
         ]
-        for urls, missing in cases:
-            with self.subTest(urls=urls), redirect_stdout(StringIO()) as output:
-                response = BytesIO(json.dumps({"urls": urls}).encode())
-                response.status = 200
-                with (
-                    patch.object(sys, "argv", ["-", "1.2.3"]),
-                    patch.object(request, "urlopen", return_value=response),
-                ):
-                    if missing:
-                        with self.assertRaises(SystemExit) as failure:
-                            exec(script, {})
-                        self.assertIn(missing["filename"], str(failure.exception))
-                        self.assertEqual(output.getvalue(), "")
-                    else:
-                        exec(script, {})
-                        self.assertEqual(output.getvalue(), "200\n")
+        for urls, expected in cases:
+            with self.subTest(urls=urls):
+                output, _ = self.run_registry_tool(["status", "1.2.3"], urls)
+                self.assertEqual(output.strip(), expected)
 
     def test_pypi_reconciliation_uses_canonical_prerelease_filenames(self):
-        script = self.plan.split("status=\"$(python - \"$version\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         canonical = "1.2.3rc1"
         urls = [
             {"filename": f"silmaril_security_sdk-{canonical}-py3-none-any.whl"},
             {"filename": f"silmaril_security_sdk-{canonical}.tar.gz"},
         ]
-        response = BytesIO(json.dumps({"urls": urls}).encode())
-        response.status = 200
-        with (
-            patch.object(sys, "argv", ["-", "1.2.3-rc1"]),
-            patch.object(request, "urlopen", return_value=response) as urlopen,
-            redirect_stdout(StringIO()) as output,
-        ):
-            exec(script, {})
-        urlopen.assert_called_once_with(
-            f"https://pypi.org/pypi/silmaril-security-sdk/{canonical}/json", timeout=20
-        )
-        self.assertEqual(output.getvalue(), "200\n")
+        output, url = self.run_registry_tool(["status", "1.2.3-rc1"], urls)
+        self.assertEqual(url, f"https://pypi.org/pypi/silmaril-security-sdk/{canonical}/json")
+        self.assertEqual(output.strip(), "complete")
+
+    def test_pypi_retry_only_stages_missing_files_from_the_qualified_artifact(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dist = Path(temp) / "dist"
+            dist.mkdir()
+            wheel = dist / "silmaril_security_sdk-1.2.3-py3-none-any.whl"
+            sdist = dist / "silmaril_security_sdk-1.2.3.tar.gz"
+            wheel.write_bytes(b"qualified wheel")
+            sdist.write_bytes(b"qualified source")
+            published = {
+                "filename": wheel.name,
+                "digests": {"sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()},
+            }
+            upload_dir = Path(temp) / "upload"
+            args = ["prepare", "1.2.3", "--dist", str(dist), "--upload-dir", str(upload_dir)]
+            output, _ = self.run_registry_tool(args, [published])
+            self.assertEqual(output.strip(), "should_upload=true")
+            self.assertEqual(list(upload_dir.iterdir()), [upload_dir / sdist.name])
+            self.assertEqual((upload_dir / sdist.name).read_bytes(), sdist.read_bytes())
+            self.assertEqual(wheel.read_bytes(), b"qualified wheel")
 
     def test_release_is_created_only_for_missing_metadata_and_an_existing_tag(self):
         for status, tag, exit_code, attempted, created in [
