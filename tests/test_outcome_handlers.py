@@ -1643,6 +1643,70 @@ async def test_a_handlers_own_timeout_still_answers_with_its_replacement(scoped)
     assert await runtime.client.protect(slow, text="event") == "fallback"
 
 
+async def _catch_a_cancellation() -> None:
+    asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+    try:
+        await asyncio.sleep(5)
+    except asyncio.CancelledError:
+        pass
+
+
+@pytest.mark.parametrize("answer", ["fallback", None])
+def test_a_cancellation_the_caller_caught_before_the_call_does_not_cancel_it(answer):
+    async def deciding(_ctx: Any, _call_next: Any) -> Any:
+        return answer
+
+    async def slow() -> str:
+        await asyncio.sleep(5)
+        return "late"
+
+    async def call() -> Any:
+        await _catch_a_cancellation()
+        runtime = connect(
+            "async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": deciding}}
+        )
+        return await runtime.client.protect(slow, text="event")
+
+    if answer is None:
+        with pytest.raises(FirewallBlockedException):
+            asyncio.run(call())
+    else:
+        assert asyncio.run(call()) == answer
+
+
+@pytest.mark.skipif(not hasattr(asyncio.Task, "cancelling"), reason="Python 3.10 cannot tell a cancelled caller")
+def test_a_caller_cancelled_again_while_a_handler_answers_is_cancelled():
+    async def call() -> Any:
+        entered = asyncio.Event()
+
+        async def replacing(_ctx: Any, _call_next: Any) -> str:
+            entered.set()
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                pass
+            return "fallback"
+
+        async def slow() -> str:
+            await asyncio.sleep(5)
+            return "late"
+
+        async def protect() -> Any:
+            await _catch_a_cancellation()
+            runtime = connect(
+                "async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": replacing}}
+            )
+            return await runtime.client.protect(slow, text="event")
+
+        protected = asyncio.ensure_future(protect())
+        await asyncio.wait_for(entered.wait(), 5)
+        protected.cancel()
+        return await protected
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(call())
+
+
 @pytest.mark.asyncio
 async def test_a_synchronous_handler_that_uses_call_nexts_value_under_the_async_client_is_refused():
     ran: list[Any] = []
