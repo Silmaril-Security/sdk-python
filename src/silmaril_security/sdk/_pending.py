@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -23,6 +24,7 @@ DEFAULT_MAX_CONCURRENT = 32
 DEFAULT_MAX_QUEUED = 64
 BACKGROUND_RETRIES = 1
 MAX_DEFERRED_SCOPES = 4096
+_CLOSED_LOOP_RECHECK_SECONDS = 0.1
 RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default=None)
 QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
 SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
@@ -76,6 +78,11 @@ def _join_async_links() -> None:
 def _enclosing_decisions() -> frozenset[Any]:
     """The unfinished queued decisions the caller runs inside, none of which can finish before it does."""
     return frozenset(decision for decision in (*_DECISIONS.get(), *_ASYNC_LINKS.get()) if not decision.done())
+
+
+def _close_unstarted(decision: Awaitable[Any]) -> None:
+    if inspect.iscoroutine(decision) and inspect.getcoroutinestate(decision) == inspect.CORO_CREATED:
+        decision.close()
 
 
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
@@ -356,12 +363,16 @@ class PendingVerdicts:
             with self._lock:
                 waiting = self._outstanding.difference(own)
                 loops = {held: self._loops[held] for held in waiting if held in self._loops}
-                outstanding = {held for held in waiting if held not in loops or not loops[held].is_closed()}
+                closed = {held for held, loop in loops.items() if loop.is_closed()}
+                for held in closed:
+                    self._outstanding.discard(held)
+                    self._loops.pop(held, None)
+                outstanding = waiting - closed
             if not outstanding:
                 return
             if _running_loop() in loops.values():
                 raise RuntimeError("flush() would block the event loop its checks run on; call it with asyncio.to_thread()")
-            wait(outstanding)
+            wait(outstanding, timeout=_CLOSED_LOOP_RECHECK_SECONDS)
 
 
 class AsyncPendingVerdicts:
@@ -471,6 +482,7 @@ class AsyncPendingVerdicts:
             return await decision
 
         task = asyncio.ensure_future(tracked())
+        task.add_done_callback(lambda done: _close_unstarted(decision) if done.cancelled() else None)
         self._outstanding.add(task)
         link = self._links.get(after)
         if link is not None:

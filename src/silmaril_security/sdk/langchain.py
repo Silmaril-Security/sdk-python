@@ -641,6 +641,9 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         async def queued(checked: Awaitable[BlockResult | None]) -> None:
             await decide(await checked)
 
+        async def deferred(submitted: asyncio.Future[BlockResult | None]) -> None:
+            await decide(await asyncio.shield(submitted))
+
         if self._sync_handler.background:
 
             async def check() -> None:
@@ -651,7 +654,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
             await decide(await classified())
         elif hook_label in _DEFERRED_LABELS:
             submitted = self._pending.submit(classified, conversation)
-            verdict = self._pending.track(queued(asyncio.shield(submitted)), submitted)
+            verdict = self._pending.track(deferred(submitted), submitted)
             verdict.add_done_callback(_retrieve)
             self._deferred.add(self._thread_runs.root(run_id), verdict)
         else:
@@ -937,7 +940,9 @@ def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_
     if not chat_model:
         return content
     if not chunk:
-        return content if isinstance(content, BaseMessage) else AIMessage(content=reply_text(content))
+        if isinstance(content, AIMessage):
+            return content
+        return AIMessage(content=content.content if isinstance(content, BaseMessage) else reply_text(content))
     if isinstance(content, AIMessageChunk):
         return content
     if isinstance(content, AIMessage):

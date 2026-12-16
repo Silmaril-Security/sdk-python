@@ -1775,3 +1775,50 @@ async def test_iterator_hooks_on_a_call_are_read_once_and_kept(kind):
 
     assert returned == "replaced" and seen == ["scraping"]
     assert runtime.payloads[0]["outcomes"] == {"scraping": SCRAPING}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_handler_that_edits_its_metadata_does_not_change_what_the_output_check_sends(kind):
+    def relabel(ctx: Any, call_next: Any) -> Any:
+        ctx.metadata["conversationId"] = "hijacked"
+        return call_next()
+
+    async def arelabel(ctx: Any, call_next: Any) -> Any:
+        ctx.metadata["conversationId"] = "hijacked"
+        return await call_next()
+
+    runtime = connect(
+        kind, [triggered("scraping"), (200, results(decision(outcomes=None)))],
+        outcomes={"scraping": {"prompt": SCRAPING, "handler": relabel if kind == "sync" else arelabel}},
+    )
+
+    await runtime.call("protect", operation(kind), text="event", output=str, metadata={"conversationId": "c1"})
+
+    assert [payload["metadata"]["conversationId"] for payload in runtime.payloads] == ["c1", "c1"]
+
+
+def test_a_verdict_whose_outcome_is_not_text_is_an_error():
+    runtime = connect("sync", [(200, results(decision("block", source="model", outcome={"slug": "x"})))])
+
+    with pytest.raises(ValueError, match="'outcome' must be a string or null"):
+        runtime.client.classify("event")
+
+
+def test_a_flush_returns_when_the_loop_of_a_held_decision_closes_while_it_waits():
+    pending = PendingVerdicts(1, 1)
+    loop = asyncio.new_event_loop()
+
+    async def hold() -> Any:
+        return pending.hold(asyncio.Event().wait())
+
+    loop.run_until_complete(hold())
+    drained = threading.Thread(target=pending.drain, daemon=True)
+    drained.start()
+    time.sleep(0.05)
+    assert drained.is_alive()
+    loop.close()
+
+    drained.join(2)
+
+    assert not drained.is_alive()

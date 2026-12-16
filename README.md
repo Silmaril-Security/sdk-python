@@ -427,7 +427,11 @@ prompt first, then custom outcomes, each in the order you declared them. A handl
 - Returning a value replaces the result. In `protect()` the value is returned
   in place of your operation's result, and `ctx.respond(content)` returns
   `content`. A value returned after `call_next()` gave the operation's result
-  still gets the `output` check; one returned without `call_next()` does not.
+  still gets the `output` check, so it must be a value `output` can read, as
+  the result type requires in the TypeScript and Go SDKs; one returned without
+  `call_next()` does not get the check.
+- Each handler gets its own copy of `ctx.tool_input` and `ctx.metadata`.
+  Changing them changes neither what runs nor what is sent.
   In an adapter, `ctx.respond(content)` builds the adapter's own reply, and a
   returned value is taken as `ctx.respond()` would take it.
 - Raising, or calling `ctx.block()`, ends the call with that exception. A
@@ -450,7 +454,9 @@ async Deep Agents hooks on a synchronous client, `flush()` also waits for
 handlers running on the event loop; call it with `asyncio.to_thread()` from
 that loop, since blocking the loop would keep them from finishing. The run a
 handler belongs to joins it at its next boundary. A run that fails cancels the
-handlers it has not joined, while its queued classifications still finish and
+handlers it has not joined, including the tool-result checks of every tool
+called in the same model turn as a tool that raises, while its queued
+classifications still finish and
 report to `on_classify`; a synchronous handler already running finishes on its
 thread, and the interpreter waits for it at exit, so an audit write is not cut
 short. Give a handler that waits on a person a timeout.
@@ -485,8 +491,8 @@ What a reply becomes:
 
 | Surface | Reply |
 | --- | --- |
-| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: a message when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`): a message reply as given, a string as an `AIMessage`, and any other value as an `AIMessage` of its JSON; the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet, a chat model's as an `AIMessageChunk`, and `batch()` gives each input what `invoke()` would. A reply to a step nested inside a protected runnable that is neither a chat model nor a tool, such as a tool call inside a protected agent, is the `FirewallBlockedException` it stands for, as is a reply to output that already streamed. |
-| Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`. |
+| `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: a message when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`): an `AIMessage` reply as given, another message as an `AIMessage` of its content, a string as an `AIMessage`, and any other value as an `AIMessage` of its JSON; the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet, a chat model's as an `AIMessageChunk`, and `batch()` gives each input what `invoke()` would. A reply to a step nested inside a protected runnable that is neither a chat model nor a tool, such as a tool call inside a protected agent, is the `FirewallBlockedException` it stands for, as is a reply to output that already streamed. |
+| Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`, so a model that keeps retrying a tool a handler keeps answering is stopped only by LangGraph's `recursion_limit`. |
 | A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 
 ### Deployments that do not evaluate custom outcomes

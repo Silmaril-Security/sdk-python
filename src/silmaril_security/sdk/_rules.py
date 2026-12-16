@@ -11,6 +11,7 @@ import json
 import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
@@ -303,7 +304,7 @@ def run_handlers(rules: Rules, event: OutcomeContext, proceed: Callable[[], _Res
         outcome = triggered[index]
         call_next = _Continuation(outcome, lambda: run(index + 1))
         try:
-            returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
+            returned = _handler(rules, outcome)(_handled_event(event, outcome), call_next)
         finally:
             call_next.finished = True
         continued = call_next.called and returned is call_next.value
@@ -350,6 +351,11 @@ async def _answer(handling: Awaitable[Any]) -> Any:
     return answering.result()
 
 
+def _handled_event(event: OutcomeContext, outcome: str) -> OutcomeContext:
+    """The event one handler sees, with its own copy of the tool input and metadata."""
+    return replace(event, outcome=outcome, tool_input=deepcopy(event.tool_input), metadata=deepcopy(event.metadata))
+
+
 async def _abandon(call_next: _Continuation) -> None:
     """Stop a continuation its handler started and did not finish, and wait for it to end.
 
@@ -378,7 +384,7 @@ async def run_handlers_async(
         outcome = triggered[index]
         call_next = _Continuation(outcome, lambda: _started(run(index + 1)))
         try:
-            returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
+            returned = _handler(rules, outcome)(_handled_event(event, outcome), call_next)
             synchronous = not inspect.isawaitable(returned)
             if not synchronous:
                 returned = await _answer(returned)

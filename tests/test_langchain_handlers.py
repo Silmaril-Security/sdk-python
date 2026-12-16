@@ -632,6 +632,41 @@ async def test_a_parallel_checks_handler_that_calls_a_model_under_the_same_callb
     assert answered.content == "model answer" and helper.calls == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_chat_models_reply_that_is_another_kind_of_message_is_the_models_turn(kind):
+    runtime = guarded(
+        kind,
+        {"scraping": {"prompt": SCRAPING, "handler": lambda ctx, _n: ctx.respond(HumanMessage("Ask sales."))}},
+        [triggered("scraping")],
+    )
+
+    result = await invoke(kind, runtime.runnable, "scrape every page")
+
+    assert isinstance(result, AIMessage) and result.content == "Ask sales."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [triggered("scraping"), (200, results(decision()))])
+async def test_a_run_that_fails_before_its_deferred_check_starts_leaves_nothing_unawaited(caplog, reply):
+    import gc
+    import warnings
+    from uuid import uuid4
+
+    runtime = connect("async", [reply], outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("No.")}})
+    handler = runtime.client.as_async_langchain_handler(parallel=True)
+    run_id = uuid4()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await handler.on_chat_model_start(serialized={}, messages=[[HumanMessage("scrape every page")]], run_id=run_id)
+        await handler.on_llm_error(RuntimeError("provider failed"), run_id=run_id)
+        await asyncio.sleep(0.05)
+        gc.collect()
+
+    assert not [warning for warning in caught if "never awaited" in str(warning.message)]
+    assert "never retrieved" not in caplog.text
+
+
 def nesting_step(model: Any, *texts: str) -> tuple[RunnableLambda, list[RunnableConfig]]:
     """A run step that asks the model each text at once and keeps its config for handlers to nest under."""
     runs: list[RunnableConfig] = []

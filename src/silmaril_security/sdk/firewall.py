@@ -163,6 +163,8 @@ def _block_result_from_json(
 ) -> BlockResult:
     if not isinstance(item, Mapping) or not isinstance(item.get("action"), str):
         raise ValueError("Firewall: backend result missing required 'action' string")
+    if not isinstance(item.get("outcome"), str | None):
+        raise ValueError("Firewall: backend result 'outcome' must be a string or null")
     return BlockResult(
         action="allow" if item["action"] == "allow" else "block",
         source=item.get("source"),

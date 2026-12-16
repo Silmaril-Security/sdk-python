@@ -37,7 +37,8 @@
   hooks on a synchronous client it also waits for handlers on the event loop,
   so calling it on that loop while a check that a handler may decide is
   pending raises `RuntimeError`; use `asyncio.to_thread()`.
-  A run that fails cancels the handlers it has not joined; its queued
+  A run that fails cancels the handlers it has not joined, including the
+  tool-result checks of tools called beside a tool that raises; its queued
   classifications still finish and report to `on_classify`.
 - A handler's reply is returned by the protected runnable it was raised for.
   A protected model called inside a protected tool does not take the tool's

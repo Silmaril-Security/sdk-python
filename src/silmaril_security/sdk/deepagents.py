@@ -127,6 +127,17 @@ def _result_text(result: Any) -> str:
     return str(result.content) if isinstance(result, ToolMessage) else str(result)
 
 
+def _step_tool_call_ids(request: Any) -> set[str]:
+    """The ids of every tool call made in the same model turn as this one."""
+    own = request.tool_call.get("id")
+    state = getattr(request, "state", None)
+    messages = state.get("messages", []) if isinstance(state, Mapping) else []
+    for message in reversed(messages):
+        if isinstance(message, AIMessage) and any(call.get("id") == own for call in message.tool_calls):
+            return {call["id"] for call in message.tool_calls if call.get("id")}
+    return {own} if own else set()
+
+
 def _latest_tool_results(messages: Sequence[Any]) -> list[ToolMessage]:
     """Results answering the newest model turn, other than denials this middleware issued."""
     index = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage)), None)
@@ -214,6 +225,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         self.on_classify = on_classify
         self._lock = RLock()
         self._pending_results: OrderedDict[tuple[str | None, str, str], Any] = OrderedDict()
+        self._failed_steps: OrderedDict[tuple[str | None, str], None] = OrderedDict()
 
     def _metadata(self, request: Any) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
@@ -471,10 +483,27 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         return conversation_id(self._metadata(request)), tool_call_id, hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
     def _remember(self, request: Any, tool_call_id: str, text: str, pending: Any) -> None:
+        conversation = conversation_id(self._metadata(request))
         with self._lock:
+            if (conversation, tool_call_id) in self._failed_steps:
+                pending.cancel()
+                return
             self._pending_results[self._result_key(request, tool_call_id, text)] = pending
             while len(self._pending_results) > MAX_REMEMBERED:
-                self._pending_results.popitem(last=False)
+                self._pending_results.popitem(last=False)[1].cancel()
+
+    def _abandon_step(self, request: Any) -> None:
+        """Cancel the result checks of every tool called beside one that failed, now or when they finish."""
+        conversation = conversation_id(self._metadata(request))
+        calls = _step_tool_call_ids(request)
+        with self._lock:
+            for call in calls:
+                self._failed_steps[(conversation, call)] = None
+            while len(self._failed_steps) > MAX_REMEMBERED:
+                self._failed_steps.popitem(last=False)
+            abandoned = [key for key in self._pending_results if key[0] == conversation and key[1] in calls]
+            for key in abandoned:
+                self._pending_results.pop(key).cancel()
 
     def _recall(self, request: Any, tool_call_id: str, text: str) -> Any:
         with self._lock:
@@ -896,7 +925,11 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             settled: Future[_Decision] = Future()
             settled.set_result(_Decision(False, called.mode, False))
             return self._tool_call_reply(request, called, settled)
-        result = handler(request)
+        try:
+            result = handler(request)
+        except BaseException:
+            self._abandon_step(request)
+            raise
         if self._defers() and isinstance(result, ToolMessage):
             self._remember(
                 request, request.tool_call["id"], _result_text(result),
@@ -920,7 +953,11 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             settled = asyncio.get_running_loop().create_future()
             settled.set_result(_Decision(False, called.mode, False))
             return self._tool_call_reply(request, called, settled)
-        result = await handler(request)
+        try:
+            result = await handler(request)
+        except BaseException:
+            self._abandon_step(request)
+            raise
         if self._defers() and isinstance(result, ToolMessage):
             self._remember(
                 request, request.tool_call["id"], _result_text(result),
