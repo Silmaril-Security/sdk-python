@@ -37,9 +37,13 @@
   hooks on a synchronous client it also waits for handlers on the event loop,
   so calling it on that loop while a check that a handler may decide is
   pending raises `RuntimeError`; use `asyncio.to_thread()`.
-  A run that fails cancels the handlers it has not joined, including the
-  tool-result checks of tools called beside a tool that raises; its queued
-  classifications still finish and report to `on_classify`.
+  A model call that fails cancels the handlers of the checks it has not
+  joined; their queued classifications still finish and report to
+  `on_classify`. A Deep Agents tool result's check runs its handlers when its
+  verdict arrives, even if the run fails before the next model call joins it.
+- A malformed `outcomes` field is an `OutcomesCompatibilityError` when the call
+  sent outcomes and is ignored when it did not; an `outcome` that is not text
+  is read as none. `ctx.respond(None)` raises `FirewallMiddlewareError`.
 - A handler's reply is returned by the protected runnable it was raised for.
   A protected model called inside a protected tool does not take the tool's
   reply as its own answer.

@@ -160,22 +160,21 @@ def _block_result_from_json(
     *,
     mode: FirewallMode | None,
     review: ReviewLevel | None,
+    outcomes_sent: bool = False,
 ) -> BlockResult:
     if not isinstance(item, Mapping) or not isinstance(item.get("action"), str):
         raise ValueError("Firewall: backend result missing required 'action' string")
-    if not isinstance(item.get("outcome"), str | None):
-        raise ValueError("Firewall: backend result 'outcome' must be a string or null")
     return BlockResult(
         action="allow" if item["action"] == "allow" else "block",
         source=item.get("source"),
         confidence=item.get("confidence"),
         severity=item.get("severity"),
-        outcome=item.get("outcome"),
+        outcome=item.get("outcome") if isinstance(item.get("outcome"), str) else None,
         governance=_governance_decision_from_json(item.get("governance")),
         model_id=item.get("model_id"),
         review=review,
         mode=mode,
-        outcomes=_triggered_outcomes_from_json(item),
+        outcomes=_triggered_outcomes_from_json(item, outcomes_sent),
     )
 
 
@@ -208,12 +207,14 @@ def _names_outcomes(detail: Any) -> bool:
     )
 
 
-def _triggered_outcomes_from_json(item: Mapping[str, Any]) -> tuple[str, ...] | None:
+def _triggered_outcomes_from_json(item: Mapping[str, Any], outcomes_sent: bool) -> tuple[str, ...] | None:
     outcomes = item.get("outcomes")
     if outcomes is None:
         return None
     if not isinstance(outcomes, list | tuple) or not all(isinstance(slug, str) for slug in outcomes):
-        raise ValueError("Firewall: backend result 'outcomes' must be a list of strings or null")
+        if outcomes_sent:
+            raise OutcomesCompatibilityError("the response's outcomes field is not a list of strings or null")
+        return None
     return tuple(outcomes)
 
 
@@ -245,7 +246,9 @@ def _block_results(
             f"{expected_length}"
         )
     return [
-        _block_result_from_json(item, mode=_normalize_mode(response_mode, mode), review=review)
+        _block_result_from_json(
+            item, mode=_normalize_mode(response_mode, mode), review=review, outcomes_sent=outcomes_sent
+        )
         for item, response_mode in zip(results, response_modes)
     ]
 

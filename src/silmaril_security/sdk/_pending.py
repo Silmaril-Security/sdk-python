@@ -310,6 +310,7 @@ class PendingVerdicts:
             return await decision
 
         task = asyncio.ensure_future(holding())
+        task.add_done_callback(lambda done: _close_unstarted(decision) if done.cancelled() else None)
         with self._lock:
             self._outstanding.add(held)
             self._loops[held] = task.get_loop()
@@ -372,7 +373,7 @@ class PendingVerdicts:
                 return
             if _running_loop() in loops.values():
                 raise RuntimeError("flush() would block the event loop its checks run on; call it with asyncio.to_thread()")
-            wait(outstanding, timeout=_CLOSED_LOOP_RECHECK_SECONDS)
+            wait(outstanding, timeout=_CLOSED_LOOP_RECHECK_SECONDS if loops else None)
 
 
 class AsyncPendingVerdicts:

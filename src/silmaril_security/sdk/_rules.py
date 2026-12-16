@@ -351,9 +351,16 @@ async def _answer(handling: Awaitable[Any]) -> Any:
     return answering.result()
 
 
+def _own_copy(value: Any) -> Any:
+    try:
+        return deepcopy(value)
+    except Exception:
+        return value
+
+
 def _handled_event(event: OutcomeContext, outcome: str) -> OutcomeContext:
-    """The event one handler sees, with its own copy of the tool input and metadata."""
-    return replace(event, outcome=outcome, tool_input=deepcopy(event.tool_input), metadata=deepcopy(event.metadata))
+    """The event one handler sees, with its own copy of the tool input and metadata where they can be copied."""
+    return replace(event, outcome=outcome, tool_input=_own_copy(event.tool_input), metadata=_own_copy(event.metadata))
 
 
 async def _abandon(call_next: _Continuation) -> None:

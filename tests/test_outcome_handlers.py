@@ -1798,11 +1798,36 @@ async def test_a_handler_that_edits_its_metadata_does_not_change_what_the_output
     assert [payload["metadata"]["conversationId"] for payload in runtime.payloads] == ["c1", "c1"]
 
 
-def test_a_verdict_whose_outcome_is_not_text_is_an_error():
+def test_a_verdict_whose_outcome_is_not_text_is_read_as_none_and_still_blocks():
     runtime = connect("sync", [(200, results(decision("block", source="model", outcome={"slug": "x"})))])
 
-    with pytest.raises(ValueError, match="'outcome' must be a string or null"):
+    with pytest.raises(FirewallBlockedException) as blocked:
         runtime.client.classify("event")
+
+    assert blocked.value.result.outcome is None
+
+
+@pytest.mark.parametrize("outcomes", [{"scraping": 0.9}, "scraping", [1]])
+def test_a_malformed_outcomes_field_is_unevaluated_outcomes_only_when_outcomes_were_sent(outcomes):
+    reply = (200, results(decision("block", source="model", outcome="secret_exposure", outcomes=outcomes)))
+    sent = connect("sync", [reply], outcomes={"scraping": SCRAPING})
+    plain = connect("sync", [reply])
+
+    with pytest.raises(OutcomesCompatibilityError):
+        sent.client.classify("event")
+    with pytest.raises(FirewallBlockedException) as blocked:
+        plain.client.classify("event")
+
+    assert blocked.value.result.outcomes is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_respond_with_none_is_a_middleware_error(kind):
+    runtime = connect(kind, [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": lambda ctx, _n: ctx.respond(None)}})
+
+    with pytest.raises(FirewallMiddlewareError, match="needs a reply"):
+        await runtime.call("protect", operation(kind), text="event")
 
 
 def test_a_flush_returns_when_the_loop_of_a_held_decision_closes_while_it_waits():

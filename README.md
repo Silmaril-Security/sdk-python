@@ -430,10 +430,13 @@ prompt first, then custom outcomes, each in the order you declared them. A handl
   still gets the `output` check, so it must be a value `output` can read, as
   the result type requires in the TypeScript and Go SDKs; one returned without
   `call_next()` does not get the check.
-- Each handler gets its own copy of `ctx.tool_input` and `ctx.metadata`.
-  Changing them changes neither what runs nor what is sent.
   In an adapter, `ctx.respond(content)` builds the adapter's own reply, and a
-  returned value is taken as `ctx.respond()` would take it.
+  returned value is taken as `ctx.respond()` would take it. `ctx.respond()`
+  with `None` raises `FirewallMiddlewareError`; return nothing to keep the
+  block.
+- Each handler gets its own copy of `ctx.tool_input` and `ctx.metadata`, when
+  they can be copied. Changing them changes neither what runs nor what is
+  sent.
 - Raising, or calling `ctx.block()`, ends the call with that exception. A
   handler's exception reaches the caller unchanged and is never caught by
   `fail_open`. Returning nothing without calling `call_next()` leaves the block
@@ -453,11 +456,11 @@ running handlers too, and a handler cannot call `flush()` itself. With the
 async Deep Agents hooks on a synchronous client, `flush()` also waits for
 handlers running on the event loop; call it with `asyncio.to_thread()` from
 that loop, since blocking the loop would keep them from finishing. The run a
-handler belongs to joins it at its next boundary. A run that fails cancels the
-handlers it has not joined, including the tool-result checks of every tool
-called in the same model turn as a tool that raises, while its queued
-classifications still finish and
-report to `on_classify`; a synchronous handler already running finishes on its
+handler belongs to joins it at its next boundary. A model call that fails
+cancels the handlers of the checks it has not joined, while their queued
+classifications still finish and report to `on_classify`. A Deep Agents tool
+result's check is joined by the next model call or the end of the run, and its
+handlers run when its verdict arrives, even if the run fails before then; a synchronous handler already running finishes on its
 thread, and the interpreter waits for it at exit, so an audit write is not cut
 short. Give a handler that waits on a person a timeout.
 
@@ -987,7 +990,8 @@ arrives, so use the runnable wrapper when streamed output must wait for it.
 
 The client remembers each allowed user message by thread ID and message ID, so
 later model calls in that conversation do not classify the same message again.
-In Shadow and Warn every check runs in the background and nothing is joined,
+A block that a handler lets continue is not remembered, so its handlers run
+again on the next model call. In Shadow and Warn every check runs in the background and nothing is joined,
 unless `fail_open=False` requires each classification to succeed. `fw.flush()`
 waits for those checks along with any other check queued on the client. An
 async handler created from a synchronous `Firewall` tracks its own checks, so
@@ -1102,7 +1106,9 @@ reached. A resumed run checks any tool result whose verdict was never joined
 before the model call uses it.
 
 The client remembers each allowed user message by thread ID and message ID, so
-later model calls in the same conversation do not classify it again. Shadow and
+later model calls in the same conversation do not classify it again. A block
+that a handler lets continue is not remembered, so its handlers run again on
+the next model call. Shadow and
 Warn classify in the background unless `fail_open=False`. LangGraph `messages`
 streams can show tokens from a model call whose response is later discarded.
 

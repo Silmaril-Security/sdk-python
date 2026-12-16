@@ -99,8 +99,13 @@ class OutcomeContext:
 
         An adapter's native reply or tool denial, and elsewhere, as in
         ``protect()``, the content itself. A bare LangChain callback handler
-        cannot reply, so there it blocks.
+        cannot reply, so there it blocks. Called with ``None``, it raises
+        ``FirewallMiddlewareError``; return nothing to keep the block.
         """
+        if content is None:
+            from silmaril_security.sdk.exceptions import FirewallMiddlewareError
+
+            raise FirewallMiddlewareError("ctx.respond() needs a reply; return nothing to keep the block")
         return content if self._respond is None else self._respond(content)
 
 
