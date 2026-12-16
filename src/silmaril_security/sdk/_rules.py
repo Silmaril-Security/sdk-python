@@ -343,6 +343,12 @@ def _cancelling() -> bool:
     return task is not None and (cancelling is None or bool(cancelling()))
 
 
+def _cancel_requested() -> bool:
+    """Whether the running task has a cancellation it has not answered. Python 3.10 cannot tell, so it counts as no."""
+    cancelling = getattr(asyncio.current_task(), "cancelling", None)
+    return cancelling is not None and bool(cancelling())
+
+
 async def _abandon(call_next: _Continuation) -> None:
     """Stop a continuation its handler started and did not finish, and wait for it to end.
 
@@ -387,6 +393,8 @@ async def run_handlers_async(
                 event.block()
             return await call_next.value
         await _abandon(call_next)
+        if _cancel_requested():
+            raise asyncio.CancelledError
         if returned is None:
             event.block()
         if synchronous and call_next.called:

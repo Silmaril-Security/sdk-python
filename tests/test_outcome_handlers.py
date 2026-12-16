@@ -1592,6 +1592,57 @@ def test_a_cancelled_caller_is_cancelled_even_when_a_handler_swallows_the_cancel
         asyncio.run(call())
 
 
+@pytest.mark.skipif(not hasattr(asyncio.Task, "cancelling"), reason="Python 3.10 cannot tell a cancelled caller")
+@pytest.mark.parametrize("calls_next", [True, False])
+def test_a_cancelled_caller_is_cancelled_even_when_a_handler_answers_with_a_replacement(calls_next):
+    async def call() -> Any:
+        entered = asyncio.Event()
+
+        async def replacing(_ctx: Any, call_next: Any) -> str:
+            entered.set()
+            try:
+                await (call_next() if calls_next else asyncio.sleep(5))
+            except asyncio.CancelledError:
+                pass
+            return "fallback"
+
+        async def slow() -> str:
+            await asyncio.sleep(5)
+            return "late"
+
+        runtime = connect(
+            "async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": replacing}}
+        )
+        protected = asyncio.ensure_future(runtime.client.protect(slow, text="event"))
+        await asyncio.wait_for(entered.wait(), 5)
+        protected.cancel()
+        return await protected
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(call())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, pytest.param(True, marks=pytest.mark.skipif(not hasattr(asyncio, "timeout"), reason="asyncio.timeout needs Python 3.11"))])
+async def test_a_handlers_own_timeout_still_answers_with_its_replacement(scoped):
+    async def impatient(_ctx: Any, call_next: Any) -> str:
+        try:
+            if not scoped:
+                return await asyncio.wait_for(call_next(), 0.01)
+            async with asyncio.timeout(0.01):
+                return await call_next()
+        except asyncio.TimeoutError:
+            return "fallback"
+
+    async def slow() -> str:
+        await asyncio.sleep(5)
+        return "late"
+
+    runtime = connect("async", [triggered("scraping")], outcomes={"scraping": {"prompt": SCRAPING, "handler": impatient}})
+
+    assert await runtime.client.protect(slow, text="event") == "fallback"
+
+
 @pytest.mark.asyncio
 async def test_a_synchronous_handler_that_uses_call_nexts_value_under_the_async_client_is_refused():
     ran: list[Any] = []
