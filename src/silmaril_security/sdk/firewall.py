@@ -195,7 +195,11 @@ def _refused_outcomes(
     if not isinstance(refusal, Mapping):
         return None
     detail = refusal.get("detail")
-    if not _names_outcomes(detail if detail is not None else refusal.get("message")):
+    if detail is None:
+        detail = refusal.get("message")
+        if not isinstance(detail, str):
+            return None
+    if not _names_outcomes(detail):
         return None
     return OutcomesCompatibilityError(f"the deployment refused the request: {error.body[:300]}")
 

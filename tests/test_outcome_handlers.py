@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections import deque
@@ -1850,3 +1851,27 @@ def test_a_flush_returns_when_the_loop_of_a_held_decision_closes_while_it_waits(
     drained.join(2)
 
     assert not drained.is_alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("body", "refused"),
+    [
+        ('{"detail": "Outcomes exceed 16 rules", "message": 42}', True),
+        ('{"detail": null, "message": "Outcomes are not accepted"}', True),
+        ('{"message": "outcomes are not accepted"}', True),
+        ('{"detail": {"reason": "x"}, "message": "outcomes are not accepted"}', False),
+        ('{"detail": 5, "message": "outcomes are not accepted"}', False),
+        ('{"detail": "", "message": "outcomes are not accepted"}', False),
+        ('{"message": [{"loc": ["body", "outcomes"]}]}', False),
+        ('{"detail": "primary_outcome threshold misconfigured", "message": "outcomes"}', False),
+    ],
+)
+async def test_a_422_body_is_read_as_a_refusal_of_the_outcomes_the_same_way_in_every_sdk(kind, body, refused):
+    runtime = connect(kind, [(422, json.loads(body))], outcomes={"scraping": SCRAPING})
+
+    with pytest.raises(OutcomesCompatibilityError if refused else SilmarilApiError) as raised:
+        await runtime.call("classify", "event")
+
+    assert isinstance(raised.value, OutcomesCompatibilityError) == refused
