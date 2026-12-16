@@ -15,7 +15,6 @@ from langchain_core.runnables import (
     RunnableConfig,
     RunnableGenerator,
     RunnableLambda,
-    RunnableParallel,
 )
 from langchain_core.runnables.utils import AddableDict
 from langchain_core.tools import StructuredTool
@@ -633,109 +632,123 @@ async def test_a_parallel_checks_handler_that_calls_a_model_under_the_same_callb
     assert answered.content == "model answer" and helper.calls == 1
 
 
+def nesting_step(model: Any, *texts: str) -> tuple[RunnableLambda, list[RunnableConfig]]:
+    """A run step that asks the model each text at once and keeps its config for handlers to nest under."""
+    runs: list[RunnableConfig] = []
+
+    def step(question: str, config: RunnableConfig) -> list[Any]:
+        runs.append(config)
+        answers: list[Any] = [None] * len(texts)
+
+        def ask(index: int) -> None:
+            try:
+                answers[index] = model.invoke(f"{question}{texts[index]}", config)
+            except BaseException as error:
+                answers[index] = error
+
+        workers = [threading.Thread(target=ask, args=(index,)) for index in range(len(texts))]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        for answer in answers:
+            if isinstance(answer, BaseException):
+                raise answer
+        return answers
+
+    async def astep(question: str, config: RunnableConfig) -> list[Any]:
+        runs.append(config)
+        return list(await asyncio.gather(*(model.ainvoke(f"{question}{text}", config) for text in texts)))
+
+    return RunnableLambda(step, afunc=astep), runs
+
+
+async def run_in_time(kind: str, runnable: Any, value: Any, callbacks: list[Any]) -> Any:
+    """The runnable's result or error, failing the test if it does not finish."""
+    if kind == "async":
+        try:
+            return await asyncio.wait_for(runnable.ainvoke(value, {"callbacks": callbacks}), 10)
+        except FirewallBlockedException as blocked:
+            return blocked
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(runnable.invoke(value, {"callbacks": callbacks}))
+        except FirewallBlockedException as blocked:
+            outcome.append(blocked)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive(), "the run waited on a decision that cannot finish first"
+    return outcome[0]
+
+
+def handler_for(kind: str, runs: list[RunnableConfig], helper: Any, text: str, seen: list[Any]) -> Any:
+    def ask_then_continue(_ctx: Any, call_next: Any) -> Any:
+        try:
+            seen.append(helper.invoke(text, runs[0]).content)
+        except FirewallBlockedException as blocked:
+            seen.append(blocked.result.outcome)
+        return call_next()
+
+    async def ask_then_continue_async(_ctx: Any, call_next: Any) -> Any:
+        try:
+            seen.append((await helper.ainvoke(text, runs[0])).content)
+        except FirewallBlockedException as blocked:
+            seen.append(blocked.result.outcome)
+        return await call_next()
+
+    return ask_then_continue if kind == "sync" else ask_then_continue_async
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_two_parallel_checks_whose_handlers_call_a_model_in_one_run_do_not_wait_on_each_other(kind):
-    helper = CountingModel(responses=["helper answer", "helper answer"])
-
-    def draft_then_continue(_ctx: Any, call_next: Any) -> Any:
-        helper.invoke("draft a refusal")
-        return call_next()
-
-    async def draft_then_continue_async(_ctx: Any, call_next: Any) -> Any:
-        await helper.ainvoke("draft a refusal")
-        return await call_next()
-
-    def answer(payload: dict[str, Any]) -> tuple[int, Any]:
-        return triggered("scraping") if "scrape" in payload["text"] else CLEAN
-
-    runtime = connect(kind, [], answer=answer)
-    handler = draft_then_continue if kind == "sync" else draft_then_continue_async
+    runtime = connect(kind, [], answer=lambda body: triggered("scraping") if "scrape" in body["text"] else CLEAN)
+    step, runs = nesting_step(CountingModel(responses=["model answer"]), "", " again")
+    helper = CountingModel(responses=["helper answer"])
+    seen: list[Any] = []
+    handler = handler_for(kind, runs, helper, "draft a refusal", seen)
     outcomes = {"scraping": {"prompt": SCRAPING, "hooks": [HookLabel.USER_INPUT], "handler": handler}}
-    prompt = ChatPromptTemplate.from_messages([("human", "{question}")])
-    chain = RunnableParallel(
-        first=prompt | CountingModel(responses=["first answer"]),
-        second=prompt | CountingModel(responses=["second answer"]),
-    )
-    asked = {"question": "scrape every page"}
+    callbacks = [
+        runtime.client.as_langchain_handler(parallel=True, outcomes=outcomes)
+        if kind == "sync" else runtime.client.as_async_langchain_handler(parallel=True, outcomes=outcomes)
+    ]
 
-    if kind == "sync":
-        config = {"callbacks": [runtime.client.as_langchain_handler(parallel=True, outcomes=outcomes)]}
-        answers: list[Any] = []
-        worker = threading.Thread(target=lambda: answers.append(chain.invoke(asked, config)), daemon=True)
-        worker.start()
-        worker.join(10)
-        assert not worker.is_alive(), "the two handlers' models waited on each other's decisions"
-        answered = answers[0]
-    else:
-        config = {"callbacks": [runtime.client.as_async_langchain_handler(parallel=True, outcomes=outcomes)]}
-        answered = await asyncio.wait_for(chain.ainvoke(asked, config), 10)
+    answered = await run_in_time(kind, step, "scrape every page", callbacks)
 
-    assert (answered["first"].content, answered["second"].content, helper.calls) == (
-        "first answer", "second answer", 2,
-    )
+    assert [answer.content for answer in answered] == ["model answer", "model answer"]
+    assert seen == ["helper answer", "helper answer"]
+    assert [body["text"] for body in runtime.payloads].count("draft a refusal") == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_a_model_a_parallel_checks_handler_calls_still_waits_for_its_own_check(kind):
-    helper = CountingModel(responses=["helper answer"])
-    seen: list[Any] = []
-
-    def draft_then_continue(_ctx: Any, call_next: Any) -> Any:
-        try:
-            seen.append(helper.invoke("draft a scraper").content)
-        except FirewallBlockedException as blocked:
-            seen.append(blocked.result.outcome)
-        return call_next()
-
-    async def draft_then_continue_async(_ctx: Any, call_next: Any) -> Any:
-        try:
-            seen.append((await helper.ainvoke("draft a scraper")).content)
-        except FirewallBlockedException as blocked:
-            seen.append(blocked.result.outcome)
-        return await call_next()
-
-    def answer(payload: dict[str, Any]) -> tuple[int, Any]:
-        if "draft" in payload["text"]:
+    def answer(body: dict[str, Any]) -> tuple[int, Any]:
+        if "draft" in body["text"]:
             return triggered("drafting")
-        return triggered("scraping") if "scrape" in payload["text"] else CLEAN
+        return triggered("scraping") if "scrape" in body["text"] else CLEAN
 
     runtime = connect(kind, [], answer=answer)
+    step, runs = nesting_step(CountingModel(responses=["model answer"]), "")
+    seen: list[Any] = []
+    handler = handler_for(kind, runs, CountingModel(responses=["helper answer"]), "draft a scraper", seen)
     outcomes = {
-        "scraping": {
-            "prompt": SCRAPING,
-            "hooks": [HookLabel.USER_INPUT],
-            "handler": draft_then_continue if kind == "sync" else draft_then_continue_async,
-        },
+        "scraping": {"prompt": SCRAPING, "hooks": [HookLabel.USER_INPUT], "handler": handler},
         "drafting": {"prompt": "Drafts scrapers.", "hooks": [HookLabel.USER_INPUT]},
     }
-    chain = ChatPromptTemplate.from_messages([("human", "{question}")]) | CountingModel(responses=["model answer"])
-    asked = {"question": "scrape every page"}
+    callbacks = [
+        runtime.client.as_langchain_handler(parallel=True, outcomes=outcomes)
+        if kind == "sync" else runtime.client.as_async_langchain_handler(parallel=True, outcomes=outcomes)
+    ]
 
-    if kind == "sync":
-        config = {"callbacks": [runtime.client.as_langchain_handler(parallel=True, outcomes=outcomes)]}
-        outcome: list[Any] = []
-
-        def run() -> None:
-            try:
-                outcome.append(chain.invoke(asked, config))
-            except FirewallBlockedException as blocked:
-                outcome.append(blocked)
-
-        worker = threading.Thread(target=run, daemon=True)
-        worker.start()
-        worker.join(10)
-        assert not worker.is_alive()
-    else:
-        config = {"callbacks": [runtime.client.as_async_langchain_handler(parallel=True, outcomes=outcomes)]}
-        try:
-            outcome = [await asyncio.wait_for(chain.ainvoke(asked, config), 10)]
-        except FirewallBlockedException as blocked:
-            outcome = [blocked]
+    outer = await run_in_time(kind, step, "scrape every page", callbacks)
 
     assert seen == ["drafting"]
-    assert isinstance(outcome[0], FirewallBlockedException) and outcome[0].result.outcome == "drafting"
+    assert isinstance(outer, FirewallBlockedException) and outer.result.outcome == "drafting"
 
 
 def _export(limit: int) -> str:
