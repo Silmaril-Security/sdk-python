@@ -434,9 +434,10 @@ prompt first, then custom outcomes, each in the order you declared them. A handl
   returned value is taken as `ctx.respond()` would take it. `ctx.respond()`
   with `None` raises `FirewallMiddlewareError`; return nothing to keep the
   block.
-- Each handler gets its own copy of `ctx.tool_input` and `ctx.metadata`, when
-  they can be copied. Changing them changes neither what runs nor what is
-  sent.
+- Each handler gets its own copy of `ctx.tool_input` and `ctx.metadata`, so
+  changing them changes neither what runs nor what is sent. A value that
+  cannot be deep-copied, such as a tool input holding a client, is passed as
+  is.
 - Raising, or calling `ctx.block()`, ends the call with that exception. A
   handler's exception reaches the caller unchanged and is never caught by
   `fail_open`. Returning nothing without calling `call_next()` leaves the block
@@ -456,11 +457,13 @@ running handlers too, and a handler cannot call `flush()` itself. With the
 async Deep Agents hooks on a synchronous client, `flush()` also waits for
 handlers running on the event loop; call it with `asyncio.to_thread()` from
 that loop, since blocking the loop would keep them from finishing. The run a
-handler belongs to joins it at its next boundary. A model call that fails
-cancels the handlers of the checks it has not joined, while their queued
-classifications still finish and report to `on_classify`. A Deep Agents tool
-result's check is joined by the next model call or the end of the run, and its
-handlers run when its verdict arrives, even if the run fails before then; a synchronous handler already running finishes on its
+handler belongs to joins it at its next boundary. With the LangChain handler,
+a run that fails cancels the handlers it has not joined. With the Deep Agents
+middleware, a model call that fails cancels the handlers of the checks it has
+not joined, and a tool result's check, joined by the next model call or the
+end of the run, runs its handlers when its verdict arrives, even if the run
+fails before then. Cancelled checks' queued classifications still finish and
+report to `on_classify`; a synchronous handler already running finishes on its
 thread, and the interpreter waits for it at exit, so an audit write is not cut
 short. Give a handler that waits on a person a timeout.
 
@@ -496,7 +499,7 @@ What a reply becomes:
 | --- | --- |
 | `protect_langchain_runnable` | The result of `invoke()` or `ainvoke()`: a message when the protected runnable is a chat model (looked for through bindings and `with_fallbacks()`): an `AIMessage` reply as given, another message as an `AIMessage` of its content, a string as an `AIMessage`, and any other value as an `AIMessage` of its JSON; the tool's `ToolMessage` for a tool called with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and raises `FirewallMiddlewareError`), otherwise the value as given. A stream, direct or piped, yields it as the only chunk when nothing has been delivered yet, a chat model's as an `AIMessageChunk`, and `batch()` gives each input what `invoke()` would. A reply to a step nested inside a protected runnable that is neither a chat model nor a tool, such as a tool call inside a protected agent, is the `FirewallBlockedException` it stands for, as is a reply to output that already streamed. |
 | Deep Agents middleware | The model's turn (an `AIMessage`, or a LangGraph `Command` that carries only an `update`, applied beside an empty turn) or the tool's `ToolMessage`, which takes the blocked call's ids. It does not count toward `max_blocked_attempts`, so a model that keeps retrying a tool a handler keeps answering is stopped only by LangGraph's `recursion_limit`. |
-| A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
+| A LangChain handler passed as a callback | A block. A callback cannot replace a result, so `ctx.respond(content)` and any returned value block. |
 
 ### Deployments that do not evaluate custom outcomes
 

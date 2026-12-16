@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, TypedDict
 
-from silmaril_security.sdk.exceptions import FirewallBlockedException
+from silmaril_security.sdk.exceptions import FirewallBlockedException, FirewallMiddlewareError
 from silmaril_security.sdk.hooks import HookLabel
 from silmaril_security.sdk.outcomes import HarmfulOutcomeValue
 
@@ -103,8 +103,6 @@ class OutcomeContext:
         ``FirewallMiddlewareError``; return nothing to keep the block.
         """
         if content is None:
-            from silmaril_security.sdk.exceptions import FirewallMiddlewareError
-
             raise FirewallMiddlewareError("ctx.respond() needs a reply; return nothing to keep the block")
         return content if self._respond is None else self._respond(content)
 
