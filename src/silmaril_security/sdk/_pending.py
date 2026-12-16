@@ -72,6 +72,11 @@ def _join_async_links() -> None:
     _ASYNC_LINKS.set((*unfinished, asyncio.current_task()))
 
 
+def enclosing_decisions() -> frozenset[Any]:
+    """The queued decisions the caller runs inside, none of which can finish before it does."""
+    return frozenset((*_DECISIONS.get(), *_ASYNC_LINKS.get()))
+
+
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
     if not done.cancelled() and done.exception() is not None:
         LOG.warning("background classification failed", exc_info=done.exception())

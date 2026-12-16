@@ -40,7 +40,7 @@
   A run that fails cancels the handlers it has not joined; its queued
   classifications still finish and report to `on_classify`.
 - A handler's reply is returned by the protected runnable it was raised for.
-  A protected model called inside a protected tool no longer takes the tool's
+  A protected model called inside a protected tool does not take the tool's
   reply as its own answer.
 - `protect_langchain_runnable()` replies with a handler's result from
   `invoke()`, streams and `batch()`; a chat model replies with a message, or an

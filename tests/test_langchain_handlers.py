@@ -585,6 +585,49 @@ async def test_a_parallel_checks_handlers_run_outside_the_clients_queue(kind):
     assert answer.content == "model answer"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_parallel_checks_handler_that_calls_a_model_under_the_same_callbacks_does_not_wait_on_itself(kind):
+    helper = CountingModel(responses=["helper answer"])
+
+    def draft_then_continue(_ctx: Any, call_next: Any) -> Any:
+        helper.invoke("draft a refusal")
+        return call_next()
+
+    async def draft_then_continue_async(_ctx: Any, call_next: Any) -> Any:
+        await helper.ainvoke("draft a refusal")
+        return await call_next()
+
+    def answer(payload: dict[str, Any]) -> tuple[int, Any]:
+        triggers = payload.get("hook") == "user_input" and "scrape" in payload["text"]
+        return triggered("scraping") if triggers else CLEAN
+
+    runtime = connect(kind, [], answer=answer)
+    outcomes = {
+        "scraping": {
+            "prompt": SCRAPING,
+            "hooks": [HookLabel.USER_INPUT],
+            "handler": draft_then_continue if kind == "sync" else draft_then_continue_async,
+        }
+    }
+    chain = ChatPromptTemplate.from_messages([("human", "{question}")]) | CountingModel(responses=["model answer"])
+    asked = {"question": "scrape every page"}
+
+    if kind == "sync":
+        config = {"callbacks": [runtime.client.as_langchain_handler(parallel=True, outcomes=outcomes)]}
+        answers: list[Any] = []
+        worker = threading.Thread(target=lambda: answers.append(chain.invoke(asked, config)), daemon=True)
+        worker.start()
+        worker.join(10)
+        assert not worker.is_alive(), "the model the handler called waited on the handler's own decision"
+        answered = answers[0]
+    else:
+        config = {"callbacks": [runtime.client.as_async_langchain_handler(parallel=True, outcomes=outcomes)]}
+        answered = await asyncio.wait_for(chain.ainvoke(asked, config), 10)
+
+    assert answered.content == "model answer" and helper.calls == 1
+
+
 def _export(limit: int) -> str:
     return "SECRET ROWS"
 

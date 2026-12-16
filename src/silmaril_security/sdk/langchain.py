@@ -27,6 +27,7 @@ from silmaril_security.sdk._pending import (
     Deferred,
     _retrieve,
     conversation_id,
+    enclosing_decisions,
     release_slot,
 )
 from silmaril_security.sdk._rules import (
@@ -261,9 +262,11 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
     def _settle(self, run_id: UUID | str) -> None:
         """Wait for every verdict deferred by this execution before it proceeds."""
         scope = self._thread_runs.root(run_id)
+        enclosing = enclosing_decisions()
         try:
             for pending in self._deferred.pending(scope):
-                pending.result()
+                if pending not in enclosing:
+                    pending.result()
         except BaseException:
             self._forget_root(scope, run_id)
             raise
@@ -586,9 +589,11 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
     async def _settle(self, run_id: UUID | str) -> None:
         """Wait for every verdict deferred by this execution before it proceeds."""
         scope = self._thread_runs.root(run_id)
+        enclosing = enclosing_decisions()
         try:
             for pending in self._deferred.pending(scope):
-                await asyncio.shield(pending)
+                if pending not in enclosing:
+                    await asyncio.shield(pending)
         except BaseException:
             self._forget_root(scope, run_id)
             raise

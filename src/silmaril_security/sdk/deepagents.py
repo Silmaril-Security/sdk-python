@@ -459,7 +459,7 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
 
         if isinstance(self.firewall, AsyncFirewall):
             task = self.firewall._pending.track(decided(), checked)
-        elif any(rule.handler for rule in self._sync_firewall()._rules(hook, self.outcomes).values()):
+        elif any(rule.handler is not None for rule in self._sync_firewall()._rules(hook, self.outcomes).values()):
             task = self._sync_firewall()._pending.hold(decided())
         else:
             task = asyncio.ensure_future(decided())
