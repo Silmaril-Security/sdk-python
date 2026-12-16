@@ -35,9 +35,13 @@
   checks a handler starts; when all are busy, a further check's handlers fail
   with `FirewallMiddlewareError` instead of waiting. With the async Deep Agents
   hooks on a synchronous client it also waits for handlers on the event loop,
-  so calling it on that loop raises `RuntimeError`; use `asyncio.to_thread()`.
+  so calling it on that loop while a check that a handler may decide is
+  pending raises `RuntimeError`; use `asyncio.to_thread()`.
   A run that fails cancels the handlers it has not joined; its queued
   classifications still finish and report to `on_classify`.
+- A handler's reply is returned by the protected runnable it was raised for.
+  A protected model called inside a protected tool no longer takes the tool's
+  reply as its own answer.
 - `protect_langchain_runnable()` replies with a handler's result from
   `invoke()`, streams and `batch()`; a chat model replies with a message, or an
   `AIMessageChunk` when streamed. A reply to a step nested inside a protected

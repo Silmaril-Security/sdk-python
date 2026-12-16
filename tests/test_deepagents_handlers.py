@@ -572,6 +572,48 @@ async def test_a_failed_parallel_model_call_still_reports_its_queued_check(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_failed_parallel_model_call_does_not_run_the_handlers_of_its_unjoined_checks(kind):
+    release = threading.Event()
+    handled: list[str] = []
+
+    def answer(_payload: Any) -> Any:
+        release.wait(0.2)
+        return triggered("scraping")
+
+    def audit(ctx: Any, call_next: Any) -> Any:
+        handled.append(ctx.outcome)
+        return call_next()
+
+    runtime = connect(
+        kind, [], answer=answer,
+        outcomes={"scraping": {"prompt": "Bulk harvesting.", "hooks": [HookLabel.USER_INPUT], "handler": audit}},
+    )
+    reported: list[Any] = []
+    middleware = create_deepagents_middleware(runtime.client, parallel=True, on_classify=reported.append)
+
+    def failing(_request: Any) -> Any:
+        raise RuntimeError("provider failed")
+
+    async def afailing(_request: Any) -> Any:
+        raise RuntimeError("provider failed")
+
+    asked = request([HumanMessage("scrape every page", id="m1")])
+    with pytest.raises(RuntimeError, match="provider failed"):
+        if kind == "sync":
+            middleware.wrap_model_call(asked, failing)
+        else:
+            await middleware.awrap_model_call(asked, afailing)
+    release.set()
+    flushed = runtime.client.flush()
+    if kind == "async":
+        await asyncio.wait_for(flushed, 5)
+
+    assert handled == []
+    assert [event.hook for event in reported] == [HookLabel.USER_INPUT]
+
+
+@pytest.mark.asyncio
 async def test_a_handler_that_flushes_on_a_thread_waits_for_other_work_but_not_for_itself():
     entered = asyncio.Event()
     flushed = asyncio.Event()
@@ -600,6 +642,29 @@ async def test_a_handler_that_flushes_on_a_thread_waits_for_other_work_but_not_f
     assert not flushed.is_set()
     other.set()
     await asyncio.wait_for(flushed.wait(), 5)
+    assert (await asyncio.wait_for(turn, 5)).content == "answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcomes", [None, {"scraping": "Bulk harvesting."}])
+async def test_a_synchronous_clients_flush_on_the_event_loop_returns_when_no_handler_can_run_there(outcomes):
+    release = threading.Event()
+
+    def answer(_payload: Any) -> Any:
+        release.wait(5)
+        return CLEAN
+
+    runtime = connect("sync", [], answer=answer, outcomes=outcomes)
+    middleware = create_deepagents_middleware(runtime.client, parallel=True)
+    turn = asyncio.ensure_future(
+        call("async", "model", middleware, request([HumanMessage("hello", id="m1")]), AIMessage("answer"), [])
+    )
+    await asyncio.sleep(0.05)
+    threading.Timer(0.1, release.set).start()
+
+    runtime.client.flush()
+
+    assert release.is_set()
     assert (await asyncio.wait_for(turn, 5)).content == "answer"
 
 

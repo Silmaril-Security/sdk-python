@@ -109,7 +109,7 @@ class _OutcomeReply(FirewallBlockedException):
     Wherever nothing can return it, it is the block the outcome would have been.
     """
 
-    def __init__(self, blocked: FirewallBlockedException, content: Any) -> None:
+    def __init__(self, blocked: FirewallBlockedException, content: Any, answerer: Any) -> None:
         super().__init__(
             prompt_text=blocked.prompt_text,
             hook=blocked.hook,
@@ -118,13 +118,14 @@ class _OutcomeReply(FirewallBlockedException):
             run_id=blocked.run_id,
         )
         self.content = content
+        self.answerer = answerer
 
     def __str__(self) -> str:
         return f"{super().__str__()}; an outcome handler supplied a reply"
 
 
 def _outcome_context(
-    answers: bool,
+    answerer: Any,
     blocked: Callable[[], FirewallBlockedException],
     text: str,
     metadata: ClassificationMetadata,
@@ -145,27 +146,27 @@ def _outcome_context(
         tool_input=tool_input,
         metadata=metadata,
         _block=raise_block,
-        _respond=lambda content: _reply_or_block(answers, blocked, content),
+        _respond=lambda content: _reply_or_block(answerer, blocked, content),
     )
 
 
 def _reply_or_block(
-    answers: bool, blocked: Callable[[], FirewallBlockedException], content: Any
+    answerer: Any, blocked: Callable[[], FirewallBlockedException], content: Any
 ) -> _OutcomeReply:
     """A protected runnable's own run returns a reply; a callback handler or an inner step blocks."""
-    if not answers:
+    if answerer is None:
         raise blocked()
-    return _OutcomeReply(blocked(), content)
+    return _OutcomeReply(blocked(), content, answerer)
 
 
 def _settle_handlers(
-    answers: bool, returned: Any, blocked: Callable[[], FirewallBlockedException]
+    answerer: Any, returned: Any, blocked: Callable[[], FirewallBlockedException]
 ) -> None:
     """Raise unless the handlers let the event continue. A callback cannot return a value."""
     if isinstance(returned, _OutcomeReply):
         raise returned
     if returned is not CONTINUED:
-        raise _OutcomeReply(blocked(), returned) if answers else blocked()
+        raise blocked() if answerer is None else _OutcomeReply(blocked(), returned, answerer)
 
 
 class SilmarilFirewallHandler(BaseCallbackHandler):
@@ -284,8 +285,9 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         metadata = self._thread_runs.metadata(run_id)
         classified = partial(self._classified, text, hook_label, tool_name, metadata)
         answers = self._replies and (self._replies_from_any_run or self._thread_runs.root(run_id) == str(run_id))
+        answerer = self if answers else None
         decide = partial(
-            self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input, answers=answers
+            self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input, answerer=answerer
         )
         conversation = conversation_id(metadata)
         if self.background:
@@ -355,7 +357,7 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         result: BlockResult | None,
         *,
         tool_input: Any = None,
-        answers: bool = False,
+        answerer: Any = None,
     ) -> None:
         """Enforce one reported verdict, running its outcome handlers outside the queue."""
         if result is None:
@@ -371,10 +373,10 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
             )
             returned = run_handlers(
                 self.firewall._rules(hook_label, self.outcomes),
-                _outcome_context(answers, blocked, text, metadata, tool_input),
+                _outcome_context(answerer, blocked, text, metadata, tool_input),
                 lambda: CONTINUED,
             )
-            _settle_handlers(answers, returned, blocked)
+            _settle_handlers(answerer, returned, blocked)
             return
         self.firewall._verdicts.remember(key, False)
 
@@ -630,8 +632,9 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         classified = partial(self._classified, text, hook_label, tool_name, metadata)
         handler = self._sync_handler
         answers = handler._replies and (handler._replies_from_any_run or self._thread_runs.root(run_id) == str(run_id))
+        answerer = handler if answers else None
         decide = partial(
-            self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input, answers=answers
+            self._decide, text, run_id, hook_label, tool_name, metadata, key, tool_input=tool_input, answerer=answerer
         )
         conversation = conversation_id(metadata)
 
@@ -704,7 +707,7 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         result: BlockResult | None,
         *,
         tool_input: Any = None,
-        answers: bool = False,
+        answerer: Any = None,
     ) -> None:
         """Enforce one reported verdict, running its outcome handlers outside the queue."""
         if result is None:
@@ -724,10 +727,10 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
 
             returned = await run_handlers_async(
                 self._sync_handler.firewall._rules(hook_label, self._sync_handler.outcomes),
-                _outcome_context(answers, blocked, text, metadata, tool_input),
+                _outcome_context(answerer, blocked, text, metadata, tool_input),
                 continued,
             )
-            _settle_handlers(answers, returned, blocked)
+            _settle_handlers(answerer, returned, blocked)
             return
         self._sync_handler.firewall._verdicts.remember(key, False)
 
@@ -942,6 +945,11 @@ def _reply(reply: _OutcomeReply, *, chat_model: bool, chunk: bool = False, tool_
     return AIMessageChunk(content=content.content if isinstance(content, BaseMessage) else reply_text(content))
 
 
+def _answered(handlers: list[Any], reply: _OutcomeReply) -> bool:
+    """Whether the reply is for the invocation that created these handlers, not one around it."""
+    return any(getattr(handler, "_sync_handler", handler) is reply.answerer for handler in handlers)
+
+
 class _Gathered:
     def __init__(self) -> None:
         self.value: Any = None
@@ -983,7 +991,7 @@ def _released(
         delivered = delivered or bool(held)
         yield from held
     except _OutcomeReply as reply:
-        if delivered:
+        if delivered or not _answered(handlers, reply):
             raise
         yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call())
     finally:
@@ -1011,7 +1019,7 @@ async def _areleased(
             delivered = True
             yield released
     except _OutcomeReply as reply:
-        if delivered:
+        if delivered or not _answered(handlers, reply):
             raise
         yield _reply(reply, chat_model=chat_model, chunk=True, tool_call=tool_call())
     finally:
@@ -1101,17 +1109,23 @@ def protect_langchain_runnable(
             return Runnable.with_retry(self, **kwargs)
 
         def invoke(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> _Output:
+            created: list[Any] = []
             try:
-                return super().invoke(input, config, **kwargs)
+                return self._binding(created).invoke(input, config, **kwargs)
             except _OutcomeReply as reply:
+                if not _answered(created, reply):
+                    raise
                 return _reply(reply, chat_model=chat_model, tool_call=tool_call(input))
 
         async def ainvoke(
             self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any
         ) -> _Output:
+            created: list[Any] = []
             try:
-                return await super().ainvoke(input, config, **kwargs)
+                return await self._binding(created).ainvoke(input, config, **kwargs)
             except _OutcomeReply as reply:
+                if not _answered(created, reply):
+                    raise
                 return _reply(reply, chat_model=chat_model, tool_call=tool_call(input))
 
         def batch(
@@ -1124,7 +1138,7 @@ def protect_langchain_runnable(
         ) -> list[_Output]:
             return await Runnable.abatch(self, inputs, config, return_exceptions=return_exceptions, **kwargs)
 
-        def _stream_binding(self, created_handlers):
+        def _binding(self, created_handlers):
             return RunnableBinding(
                 bound=self.bound, kwargs=self.kwargs, config=self.config,
                 config_factories=[
@@ -1140,7 +1154,7 @@ def protect_langchain_runnable(
         def stream(self, input: _Input, config: RunnableConfig | None = None, **kwargs: Any) -> Iterator[_Output]:
             created: list[Any] = []
             return _released(
-                self._stream_binding(created).stream(input, config, **kwargs),
+                self._binding(created).stream(input, config, **kwargs),
                 created, chat_model, partial(tool_call, input),
             )
 
@@ -1150,7 +1164,7 @@ def protect_langchain_runnable(
             created: list[Any] = []
             gathered = _Gathered()
             return _released(
-                self._stream_binding(created).transform(map(gathered.add, input) if tool else input, config, **kwargs),
+                self._binding(created).transform(map(gathered.add, input) if tool else input, config, **kwargs),
                 created, chat_model, lambda: tool_call(gathered.value),
             )
 
@@ -1159,7 +1173,7 @@ def protect_langchain_runnable(
         ) -> AsyncIterator[_Output]:
             created: list[Any] = []
             return _areleased(
-                self._stream_binding(created).astream(input, config, **kwargs),
+                self._binding(created).astream(input, config, **kwargs),
                 created, chat_model, partial(tool_call, input),
             )
 
@@ -1169,7 +1183,7 @@ def protect_langchain_runnable(
             created: list[Any] = []
             gathered = _Gathered()
             return _areleased(
-                self._stream_binding(created).atransform(gathered.athrough(input) if tool else input, config, **kwargs),
+                self._binding(created).atransform(gathered.athrough(input) if tool else input, config, **kwargs),
                 created, chat_model, lambda: tool_call(gathered.value),
             )
 

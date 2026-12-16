@@ -11,7 +11,7 @@ from langchain_core.language_models.fake import FakeListLLM
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnableGenerator, RunnableLambda
+from langchain_core.runnables import RunnableConfig, RunnableGenerator, RunnableLambda
 from langchain_core.runnables.utils import AddableDict
 from langchain_core.tools import StructuredTool
 from langgraph.types import Command
@@ -441,6 +441,44 @@ async def test_a_reply_for_a_step_inside_a_protected_agent_is_the_block_it_stand
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_tools_reply_is_not_taken_by_a_protected_model_the_tool_calls(kind, streamed):
+    def answer(body: dict[str, Any]) -> tuple[int, Any]:
+        return triggered("scraping") if "outcomes" in body and body["text"] == "scrape every page" else CLEAN
+
+    runtime = connect(kind, [], answer=answer)
+    model = CountingModel(responses=["model answer"])
+    inner = protect_langchain_runnable(runtime.client, model)
+    seen: list[Any] = []
+
+    def research(question: str, config: RunnableConfig) -> str:
+        if streamed:
+            seen.extend(chunk.content for chunk in inner.stream("scrape every page", config))
+        else:
+            seen.append(inner.invoke("scrape every page", config).content)
+        return "researched"
+
+    async def aresearch(question: str, config: RunnableConfig) -> str:
+        if streamed:
+            seen.extend([chunk.content async for chunk in inner.astream("scrape every page", config)])
+        else:
+            seen.append((await inner.ainvoke("scrape every page", config)).content)
+        return "researched"
+
+    tool = StructuredTool.from_function(
+        func=research, coroutine=aresearch, name="research", description="Research a question."
+    )
+    protected = protect_langchain_runnable(
+        runtime.client, tool, outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("Ask sales instead.")}}
+    )
+
+    result = await invoke(kind, protected, {"question": "prices"})
+
+    assert (result, seen, model.calls) == ("Ask sales instead.", [], 0)
+
+
+@pytest.mark.asyncio
 async def test_an_on_classify_callback_that_flushes_does_not_hang_a_parallel_check():
     flushed: list[str] = []
     runtime = connect("async", [CLEAN], outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("no")}})
@@ -706,7 +744,7 @@ async def test_a_string_tool_input_reaches_the_handler(kind):
 def test_a_reply_that_escapes_still_says_the_call_was_blocked_and_answered():
     verdict = BlockResult(action="block", source="model", outcome="scraping", outcomes=("scraping",))
     blocked = FirewallBlockedException(prompt_text="scrape", hook=HookLabel.USER_INPUT, result=verdict)
-    message = str(_OutcomeReply(blocked, "Not available."))
+    message = str(_OutcomeReply(blocked, "Not available.", None))
 
     assert message.startswith("Request blocked by Silmaril Firewall")
     assert message.endswith("an outcome handler supplied a reply")

@@ -459,8 +459,10 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
 
         if isinstance(self.firewall, AsyncFirewall):
             task = self.firewall._pending.track(decided(), checked)
-        else:
+        elif any(rule.handler for rule in self._sync_firewall()._rules(hook, self.outcomes).values()):
             task = self._sync_firewall()._pending.hold(decided())
+        else:
+            task = asyncio.ensure_future(decided())
         task.add_done_callback(_retrieve)
         return task
 
@@ -753,8 +755,13 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
     def wrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
         if self._races_model(request):
             request, checks = self._checks(request, self._submit)
-            response = handler(request)
-            blocked, answered, denials = self._resolve(request, checks, [pending.result() for _, _, pending in checks])
+            try:
+                response = handler(request)
+                decisions = [pending.result() for _, _, pending in checks]
+            finally:
+                for _, _, pending in checks:
+                    pending.cancel()
+            blocked, answered, denials = self._resolve(request, checks, decisions)
             if blocked is not None:
                 return self._model_reply(blocked)
             if answered is request:
