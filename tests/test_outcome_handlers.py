@@ -784,11 +784,15 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
         "outcome options need up to 1100 tokens; this tenant's window allows 1024",
         "outcome options take 1100 tokens; at most 1024 are allowed",
         "custom outcomes need an authenticated organization or API key",
+        "Outcomes exceed 16 rules",
         [{"loc": ["body", "outcomes", "scraping"], "msg": "too long"}],
     ]:
         refused = connect(kind, [(422, {"detail": detail})], outcomes={"scraping": SCRAPING})
         with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
             await refused.call("classify", "event")
+    refused = connect(kind, [(422, {"message": "Custom outcomes are not accepted here"})], outcomes={"scraping": SCRAPING})
+    with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
+        await refused.call("classify", "event")
 
     echoed = '{"detail": [{"loc": ["body", "text"], "input": {"outcomes": {"scraping": "x"}}}]}'
     for outcomes, body in [
@@ -798,7 +802,6 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
         ({"scraping": SCRAPING}, '{"detail": "primary_outcome threshold misconfigured"}'),
         ({"scraping": SCRAPING}, '{"detail": "metadata.outcome_hint must be a string"}'),
         ({"scraping": SCRAPING}, '{"detail": "outcome_hint is invalid"}'),
-        ({"scraping": SCRAPING}, '{"detail": "Outcomes exceed 16 rules"}'),
         ({"scraping": SCRAPING}, '{"detail": "the custom_outcomes flag is invalid"}'),
         ({"scraping": SCRAPING}, echoed),
         ({"scraping": SCRAPING}, "outcome service unavailable"),

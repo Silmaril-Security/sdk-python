@@ -506,9 +506,10 @@ What a reply becomes:
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK raises `OutcomesCompatibilityError`
 instead of treating the answer as a pass. A 422 refuses them when its `detail`
-text contains the word `outcome` or `outcomes`, as every Firewall refusal of
-custom outcomes does (`primary_outcome` or `outcome_hint` does not count), or
-a validation error's `loc` names `outcomes`. A call with custom
+text, or its `message` when it has no `detail`, contains the word `outcome` or
+`outcomes` in any case, as every Firewall refusal of custom outcomes does
+(`primary_outcome` or `outcome_hint` does not count), or a validation error's
+`loc` names `outcomes`. A call with custom
 outcomes is never sent to version 1 of the classify API: when version 2 answers
 HTTP 404 or 405, or 403 with API Gateway's missing-route answer
 (`{"message": "Missing Authentication Token"}`), the error carries that
