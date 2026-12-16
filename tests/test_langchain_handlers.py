@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
+import warnings
 from typing import Any
 
 import pytest
@@ -54,6 +56,15 @@ def guarded(kind: str, outcomes: dict[str, Any], responses: list[Any], **options
     runtime.model = CountingModel(responses=["model answer"])
     runtime.runnable = protect_langchain_runnable(runtime.client, runtime.model, **options)
     return runtime
+
+
+@pytest.fixture
+def langchains_unawaited_callbacks() -> Any:
+    """Collect the callback coroutines LangChain never awaits once a callback raises, in the test that raised."""
+    yield
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="coroutine 'ahandle_event' was never awaited")
+        gc.collect()
 
 
 async def invoke(kind: str, runnable: Any, value: Any, config: Any = None) -> Any:
@@ -447,7 +458,7 @@ async def test_a_reply_for_a_step_inside_a_protected_agent_is_the_block_it_stand
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("streamed", [False, True])
-async def test_a_tools_reply_is_not_taken_by_a_protected_model_the_tool_calls(kind, streamed):
+async def test_a_tools_reply_is_not_taken_by_a_protected_model_the_tool_calls(kind, streamed, langchains_unawaited_callbacks):
     def answer(body: dict[str, Any]) -> tuple[int, Any]:
         return triggered("scraping") if "outcomes" in body and body["text"] == "scrape every page" else CLEAN
 
@@ -649,8 +660,6 @@ async def test_a_chat_models_reply_that_is_another_kind_of_message_is_the_models
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply", [triggered("scraping"), (200, results(decision()))])
 async def test_a_run_that_fails_before_its_deferred_check_starts_leaves_nothing_unawaited(caplog, reply):
-    import gc
-    import warnings
     from uuid import uuid4
 
     runtime = connect("async", [reply], outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("No.")}})
