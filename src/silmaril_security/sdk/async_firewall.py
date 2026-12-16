@@ -207,8 +207,9 @@ class AsyncFirewall(OutcomeLayers):
 
         Cancelling a task that is awaiting ``aclose()`` cancels only that waiter.
         The drain-and-close work continues on a shared close task, so an SDK-owned
-        pool is not leaked. A failed close is logged, re-raised to remaining
-        waiters, and can be retried; it does not leave a permanent closing state.
+        pool is not leaked. If shutdown fails after the owned HTTPX client has
+        marked itself closed, later callers observe the same failure. Failures
+        before that point can be retried.
         """
         if self._closed:
             return
@@ -246,9 +247,12 @@ class AsyncFirewall(OutcomeLayers):
                 await self._client.aclose()
             self._closed = True
         except BaseException:
-            self._closing = False
-            self._pending.closing = False
-            self._close_task = None
+            # HTTPX marks the client closed before closing its transport. Calling it
+            # again after a transport failure would return without cleaning up.
+            if not (self._owns_client and self._client is not None and self._client.is_closed):
+                self._closing = False
+                self._pending.closing = False
+                self._close_task = None
             raise
 
     def _observe_close_task(self, task: asyncio.Task[None]) -> None:

@@ -925,6 +925,34 @@ async def test_cancelled_aclose_waiter_during_client_close_still_closes_once(mon
         await fw.classify("after close")
 
 
+@pytest.mark.asyncio
+async def test_owned_httpx_close_failure_cannot_be_reported_as_success(monkeypatch):
+    class FailingCloseTransport(httpx.MockTransport):
+        attempts = 0
+
+        async def aclose(self) -> None:
+            self.attempts += 1
+            raise OSError("transport cleanup failed")
+
+    transport = FailingCloseTransport(lambda request: response(request))
+    real_client = httpx.AsyncClient
+
+    def make_client(**kwargs: Any) -> httpx.AsyncClient:
+        return real_client(transport=transport, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+    fw = AsyncFirewall(api_key="sk", api_url=TEST_API_URL)
+    await fw.classify("warm the pool")
+
+    for _ in range(2):
+        with pytest.raises(OSError, match="transport cleanup failed"):
+            await fw.aclose()
+
+    assert transport.attempts == 1
+    with pytest.raises(RuntimeError, match="closing"):
+        await fw.classify("after failed close")
+
+
 class InterruptedErrorBody(httpx.AsyncByteStream):
     def __init__(self, error: BaseException, *, fail_close: bool = False) -> None:
         self.error = error

@@ -48,6 +48,23 @@
   `classify()` per input. On a client with custom outcomes it raises
   `OutcomesCompatibilityError`, because a batch cannot carry them.
 
+## 1.0.11
+
+- Keep a failed async HTTP transport shutdown visible on later calls to `aclose()`.
+- Recover interrupted PyPI uploads by retrying with the original qualified distributions.
+
+## 1.0.10
+
+- Document the changes shipped in 1.0.9 and pin its nullable batch hook types in the installation example.
+
+## 1.0.9
+
+- Prevent closing an async Firewall client from an active classification or one
+  of its child tasks while still allowing those tasks to close it after the
+  classification returns.
+- Require both the wheel and source distribution when reconciling an existing
+  PyPI release.
+
 ## 1.0.8
 
 - Honor a retryable response's `Retry-After` header in the async client even if
