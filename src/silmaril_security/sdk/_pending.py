@@ -13,6 +13,7 @@ from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from threading import BoundedSemaphore, Lock, Thread, local
 from typing import Any, TypeVar
+from weakref import WeakKeyDictionary
 
 from silmaril_security.sdk.exceptions import FirewallMiddlewareError, OutcomesCompatibilityError
 
@@ -72,7 +73,7 @@ def _join_async_links() -> None:
     _ASYNC_LINKS.set((*unfinished, asyncio.current_task()))
 
 
-def enclosing_decisions() -> frozenset[Any]:
+def _enclosing_decisions() -> frozenset[Any]:
     """The queued decisions the caller runs inside, none of which can finish before it does."""
     return frozenset((*_DECISIONS.get(), *_ASYNC_LINKS.get()))
 
@@ -622,9 +623,12 @@ class Deferred:
     def __init__(self) -> None:
         self._lock = Lock()
         self._scopes: dict[str, list[Any]] = {}
+        self._deferred_inside: WeakKeyDictionary[Any, frozenset[Any]] = WeakKeyDictionary()
 
     def add(self, scope: str, pending: Any) -> None:
+        inside = _enclosing_decisions()
         with self._lock:
+            self._deferred_inside[pending] = inside
             if scope not in self._scopes and len(self._scopes) >= MAX_DEFERRED_SCOPES:
                 self._scopes = {
                     kept: verdicts
@@ -637,6 +641,20 @@ class Deferred:
         """Return the scope's verdicts, which stay visible to every joining callback."""
         with self._lock:
             return list(self._scopes.get(scope, ()))
+
+    def joined(self, scope: str) -> list[Any]:
+        """The scope's verdicts the caller waits for.
+
+        A run that an outcome handler starts waits only for verdicts deferred
+        inside every decision it runs inside. The handler's own decision, and
+        any other deferred before the handler ran, cannot finish before it.
+        """
+        inside = _enclosing_decisions()
+        with self._lock:
+            return [
+                pending for pending in self._scopes.get(scope, ())
+                if inside <= self._deferred_inside.get(pending, frozenset())
+            ]
 
     def settled(self, scope: str) -> None:
         """Forget verdicts that passed; a failed one stays until the scope is taken."""

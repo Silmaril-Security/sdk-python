@@ -461,10 +461,9 @@ the handlers through `call_next()`, so a handler can catch it. The synchronous
 `protect()` runs the operation before any handler, so its failure always ends
 the call.
 
-A caller cancelled while a handler awaits `call_next()` is cancelled even if the
-handler catches the cancellation. A handler whose own wait on `call_next()`
-times out keeps the block, except on Python 3.10, which cannot tell the two
-apart, so there the call ends with the cancellation.
+A caller cancelled while a handler runs is cancelled, even if the handler
+catches the cancellation. A handler whose own wait on `call_next()`
+times out keeps the block, and a replacement it returns stands.
 
 A `with_fallbacks()` chain treats a block or a reply as a failure and tries the
 next runnable, which is checked in turn. Set `exceptions_to_handle` to your

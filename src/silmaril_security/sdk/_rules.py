@@ -336,17 +336,18 @@ def _started(continuation: Awaitable[Any]) -> asyncio.Task[Any]:
     return task
 
 
-def _cancelling() -> bool:
-    """Whether the running task is itself being cancelled. Python 3.10 cannot tell, so it counts as yes."""
-    task = asyncio.current_task()
-    cancelling = getattr(task, "cancelling", None)
-    return task is not None and (cancelling is None or bool(cancelling()))
-
-
-def _cancel_requests() -> int:
-    """How many cancellations the running task has not answered. Python 3.10 cannot tell, so it counts none."""
-    cancelling = getattr(asyncio.current_task(), "cancelling", None)
-    return cancelling() if cancelling is not None else 0
+async def _answer(handling: Awaitable[Any]) -> Any:
+    """A handler's answer, awaited so that the caller's cancellation ends the call whatever the handler does with it."""
+    answering = asyncio.ensure_future(handling)
+    try:
+        await asyncio.wait([answering])
+    except asyncio.CancelledError:
+        answering.cancel()
+        await asyncio.wait([answering])
+        if not answering.cancelled():
+            answering.exception()
+        raise
+    return answering.result()
 
 
 async def _abandon(call_next: _Continuation) -> None:
@@ -376,12 +377,11 @@ async def run_handlers_async(
             return await proceed()
         outcome = triggered[index]
         call_next = _Continuation(outcome, lambda: _started(run(index + 1)))
-        earlier = _cancel_requests()
         try:
             returned = _handler(rules, outcome)(replace(event, outcome=outcome), call_next)
             synchronous = not inspect.isawaitable(returned)
             if not synchronous:
-                returned = await returned
+                returned = await _answer(returned)
         except BaseException:
             await _abandon(call_next)
             raise
@@ -390,12 +390,10 @@ async def run_handlers_async(
         if call_next.called and (returned is None or returned is call_next.value):
             if call_next.error is not None:
                 raise call_next.error
-            if call_next.value.cancelled() and not _cancelling():
+            if call_next.value.cancelled():
                 event.block()
             return await call_next.value
         await _abandon(call_next)
-        if _cancel_requests() > earlier:
-            raise asyncio.CancelledError
         if returned is None:
             event.block()
         if synchronous and call_next.called:

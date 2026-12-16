@@ -1561,7 +1561,7 @@ def test_an_async_handler_whose_call_next_timed_out_keeps_the_block_where_python
         )
         return await runtime.client.protect(slow, text="event")
 
-    with pytest.raises(FirewallBlockedException if hasattr(asyncio.Task, "cancelling") else asyncio.CancelledError):
+    with pytest.raises(FirewallBlockedException):
         asyncio.run(call())
 
 
@@ -1592,7 +1592,6 @@ def test_a_cancelled_caller_is_cancelled_even_when_a_handler_swallows_the_cancel
         asyncio.run(call())
 
 
-@pytest.mark.skipif(not hasattr(asyncio.Task, "cancelling"), reason="Python 3.10 cannot tell a cancelled caller")
 @pytest.mark.parametrize("calls_next", [True, False])
 def test_a_cancelled_caller_is_cancelled_even_when_a_handler_answers_with_a_replacement(calls_next):
     async def call() -> Any:
@@ -1674,7 +1673,6 @@ def test_a_cancellation_the_caller_caught_before_the_call_does_not_cancel_it(ans
         assert asyncio.run(call()) == answer
 
 
-@pytest.mark.skipif(not hasattr(asyncio.Task, "cancelling"), reason="Python 3.10 cannot tell a cancelled caller")
 def test_a_caller_cancelled_again_while_a_handler_answers_is_cancelled():
     async def call() -> Any:
         entered = asyncio.Event()
