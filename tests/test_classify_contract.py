@@ -46,6 +46,7 @@ from silmaril_security.sdk._classify_contract import (
 )
 from silmaril_security.sdk.firewall import _block_results
 
+# Classify 2.1 fixtures from SilmarilFirewall at 68a78a71474a1a2b5e6eb07625f9622a67c0cdf4.
 CONTRACT = Path(__file__).parent / "contracts" / "classify" / "v2"
 CASES = json.loads((CONTRACT / "cases.json").read_bytes())
 CASE_NAME = itemgetter("name")
@@ -175,7 +176,13 @@ def test_version_2_body_decodes_to_its_decisions(case):
 
 @pytest.mark.parametrize("case", CASES, ids=CASE_NAME)
 def test_version_1_body_adapts_to_the_pinned_body(case):
-    assert adapt_v1_response(case["v1"]) == case["adapted"]
+    expected = case["adapted"]
+    # The SDK 1.0 fallback produces only the fields it exposes.
+    results = [
+        {key: value for key, value in item.items() if key != "outcomes"}
+        for item in expected["results"]
+    ]
+    assert adapt_v1_response(case["v1"]) == {**expected, "results": results}
 
 
 @pytest.mark.parametrize("case", CASES, ids=CASE_NAME)
