@@ -656,6 +656,7 @@ async def test_a_run_that_fails_before_its_deferred_check_starts_leaves_nothing_
     runtime = connect("async", [reply], outcomes={"scraping": {"prompt": SCRAPING, "handler": replying("No.")}})
     handler = runtime.client.as_async_langchain_handler(parallel=True)
     run_id = uuid4()
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         await handler.on_chat_model_start(serialized={}, messages=[[HumanMessage("scrape every page")]], run_id=run_id)
@@ -663,7 +664,7 @@ async def test_a_run_that_fails_before_its_deferred_check_starts_leaves_nothing_
         await asyncio.sleep(0.05)
         gc.collect()
 
-    assert not [warning for warning in caught if "never awaited" in str(warning.message)]
+    assert [str(warning.message) for warning in caught if "never awaited" in str(warning.message)] == []
     assert "never retrieved" not in caplog.text
 
 
