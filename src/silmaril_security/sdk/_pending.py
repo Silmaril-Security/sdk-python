@@ -74,8 +74,8 @@ def _join_async_links() -> None:
 
 
 def _enclosing_decisions() -> frozenset[Any]:
-    """The queued decisions the caller runs inside, none of which can finish before it does."""
-    return frozenset((*_DECISIONS.get(), *_ASYNC_LINKS.get()))
+    """The unfinished queued decisions the caller runs inside, none of which can finish before it does."""
+    return frozenset(decision for decision in (*_DECISIONS.get(), *_ASYNC_LINKS.get()) if not decision.done())
 
 
 def _report(done: Future[Any] | asyncio.Future[Any]) -> None:
@@ -646,8 +646,9 @@ class Deferred:
         """The scope's verdicts the caller waits for.
 
         A run that an outcome handler starts waits only for verdicts deferred
-        inside every decision it runs inside. The handler's own decision, and
-        any other deferred before the handler ran, cannot finish before it.
+        inside every unfinished decision it runs inside. The others belong to
+        the run around it, whose own boundaries wait for every verdict, and
+        the handler's own decision cannot finish before the handler does.
         """
         inside = _enclosing_decisions()
         with self._lock:

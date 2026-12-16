@@ -1487,6 +1487,34 @@ def test_abandoning_a_scope_stops_its_pending_decisions():
 
 
 @pytest.mark.asyncio
+async def test_a_run_that_outlives_the_decision_it_started_in_joins_every_check_its_handlers_deferred():
+    deferred = Deferred()
+    pending = AsyncPendingVerdicts(1, 1)
+    classified = asyncio.get_running_loop().create_future()
+    classified.set_result(None)
+    inner_check = asyncio.get_running_loop().create_future()
+    inner_check.set_result(None)
+
+    async def handler() -> None:
+        deferred.add("run", inner_check)
+
+    async def run() -> tuple[Any, list[Any]]:
+        await outer
+        decided = pending.track(handler(), classified)
+        deferred.add("run", decided)
+        await decided
+        return decided, deferred.joined("run")
+
+    async def outer_handler() -> asyncio.Task[tuple[Any, list[Any]]]:
+        return asyncio.ensure_future(run())
+
+    outer = pending.track(outer_handler(), classified)
+    decided, joined = await asyncio.wait_for(await outer, 5)
+
+    assert joined == [decided, inner_check]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_a_batch_reads_one_shot_hooks_once(kind):
     runtime = connect(kind, [(200, results(decision(), decision()))])
@@ -1544,7 +1572,7 @@ async def test_hooks_may_be_any_iterable_of_hook_labels_and_are_kept(kind):
     ]
 
 
-def test_an_async_handler_whose_call_next_timed_out_keeps_the_block_where_python_can_tell():
+def test_an_async_handler_whose_call_next_timed_out_keeps_the_block():
     async def impatient(_ctx: Any, call_next: Any) -> None:
         try:
             await asyncio.wait_for(call_next(), 0.01)
