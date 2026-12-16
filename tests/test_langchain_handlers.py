@@ -735,6 +735,7 @@ async def test_a_model_a_parallel_checks_handler_calls_still_waits_for_its_own_c
             outcome = [blocked]
 
     assert seen == ["drafting"]
+    assert isinstance(outcome[0], FirewallBlockedException) and outcome[0].result.outcome == "drafting"
 
 
 def _export(limit: int) -> str:
