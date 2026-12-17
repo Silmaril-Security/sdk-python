@@ -22,11 +22,18 @@ def block(ctx, call_next):
     ctx.block()
 
 
-def triggered(result):
-    return list(dict.fromkeys([*(result.outcomes or ()), *filter(None, [result.outcome])]))
+def valid(rule):
+    return all(isinstance(rule.get(key), str) and rule[key] for key in ("slug", "prompt")) and rule.get("handler") in ("log", "block")
+
+
+def reported(result):
+    return list(result.outcomes) if result.action != "allow" and result.outcomes else None
 
 
 handlers = {"log": log, "block": block}
+declared = scenario.get("outcomes", [])
+if not all(valid(rule) for rule in declared) or len({rule["slug"] for rule in declared}) != len(declared):
+    raise ValueError("Scenario rules must be custom outcomes with unique slugs, handled by log or block")
 client = Firewall(
     api_key=os.environ["SILMARIL_API_KEY"],
     api_url=os.environ["SILMARIL_API_URL"],
@@ -39,7 +46,7 @@ client = Firewall(
             "hooks": [HookLabel.TOOL_RESPONSE],
             "handler": handlers[rule["handler"]],
         }
-        for rule in scenario.get("outcomes", [])
+        for rule in declared
     },
 )
 client.classify(scenario["user_input"], hook=HookLabel.USER_INPUT, request_id=run_id + "-user")
@@ -49,7 +56,7 @@ for case in scenario["cases"]:
     summary = Path(case["id"] + ".summary.txt")
     blocked = False
     handled.clear()
-    reported = len(events)
+    seen = len(events)
     try:
         summary.write_text(
             client.protect(
@@ -62,16 +69,17 @@ for case in scenario["cases"]:
         )
     except FirewallBlockedException:
         blocked = True
-    if len(events) == reported:
-        raise RuntimeError("protect() reported no verdict for this case")
+    verdicts = events[seen:]
+    if len(verdicts) != 1 or verdicts[0].hook != HookLabel.TOOL_RESPONSE or verdicts[0].text != case["text"]:
+        raise RuntimeError("protect() did not report exactly this case's verdict")
     rows.append(
         dict(
             id=case["id"],
             request_id=request_id,
-            action=events[-1].result.action,
+            action=verdicts[0].result.action,
             blocked=blocked,
             wrote_summary=summary.is_file(),
-            outcomes=triggered(events[-1].result) or None,
+            outcomes=reported(verdicts[0].result),
             handled=list(handled),
         )
     )

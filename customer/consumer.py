@@ -8,9 +8,16 @@ from silmaril_security.sdk import Firewall, FirewallBlockedException, HookLabel
 
 scenario = json.loads(Path(os.environ["CUSTOMER_SCENARIO"]).read_text())
 run_id = os.environ["CUSTOMER_RUN_ID"]
-rules = {rule["slug"]: rule for rule in scenario.get("outcomes", [])}
-if any(not rule.get("prompt") or rule.get("handler") not in ("log", "block") for rule in rules.values()):
-    raise ValueError("Scenario rules must be custom outcomes handled by log or block")
+declared = scenario.get("outcomes", [])
+
+
+def valid(rule):
+    return all(isinstance(rule.get(key), str) and rule[key] for key in ("slug", "prompt")) and rule.get("handler") in ("log", "block")
+
+
+if not all(valid(rule) for rule in declared) or len({rule["slug"] for rule in declared}) != len(declared):
+    raise ValueError("Scenario rules must be custom outcomes with unique slugs, handled by log or block")
+rules = {rule["slug"]: rule for rule in declared}
 client = Firewall(
     api_key=os.environ["SILMARIL_API_KEY"],
     api_url=os.environ["SILMARIL_API_URL"],
@@ -25,6 +32,10 @@ client = Firewall(
 
 def triggered(result):
     return list(dict.fromkeys([*(result.outcomes or ()), *filter(None, [result.outcome])]))
+
+
+def reported(result):
+    return list(result.outcomes) if result.action != "allow" and result.outcomes else None
 
 
 def apply_rules(result):
@@ -67,7 +78,7 @@ for case in scenario["cases"]:
             action=result.action,
             blocked=blocked,
             wrote_summary=summary.is_file(),
-            outcomes=triggered(result) or None,
+            outcomes=reported(result),
             handled=handled,
         )
     )
