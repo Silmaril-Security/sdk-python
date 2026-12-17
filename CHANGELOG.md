@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.12
+
+- Include the OpenAI provider dependency in the LangChain example installation.
+
 ## 1.0.11
 
 - Keep a failed async HTTP transport shutdown visible on later calls to `aclose()`.
