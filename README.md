@@ -415,10 +415,13 @@ fw = Firewall(
 
 ### Handlers
 
-In Block mode a triggered outcome without a handler, declared or not (such as
-a built-in outcome without a rule), blocks before any
-handler runs. Otherwise each triggered outcome's handler runs: rules without a
-prompt first, then custom outcomes, each in the order you declared them. A handler chooses one of three things:
+In Block mode a triggered outcome no rule declares, such as a built-in outcome
+without a rule, blocks before any handler runs. Otherwise each triggered
+outcome's handler runs: rules without a prompt, which handle built-in outcomes,
+first, then custom outcomes, each in the order you declared them. A rule
+without a handler runs `ctx.block()` at its place, so an earlier handler can
+reply first or catch that block around `call_next()`. A handler chooses one of
+three things:
 
 - `return call_next()` continues to the next triggered outcome and finally to
   the protected call. A handler that calls `call_next()` and returns nothing
@@ -506,10 +509,12 @@ What a reply becomes:
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK raises `OutcomesCompatibilityError`
 instead of treating the answer as a pass. A 422 refuses them when its `detail`
-text, or its `message` when it has no `detail`, contains the word `outcome` or
-`outcomes` in any case, as every Firewall refusal of custom outcomes does
-(`primary_outcome` or `outcome_hint` does not count), or a validation error's
-`loc` names `outcomes`. A call with custom
+text contains the word `outcome` or `outcomes` in any case, as every Firewall
+refusal of custom outcomes does (`primary_outcome` or `outcome_hint` does not
+count), or a validation error's `loc` names `outcomes`; any other error is
+reported as it is. A response whose `outcomes` field is neither a list of
+strings nor null raises it too. A call that sent no custom outcomes ignores
+that field and the response's `outcome` with it, so the block stands. A call with custom
 outcomes is never sent to version 1 of the classify API: when version 2 answers
 HTTP 404 or 405, or 403 with API Gateway's missing-route answer
 (`{"message": "Missing Authentication Token"}`), the error carries that
@@ -736,7 +741,7 @@ event for that conversation.
 - `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
 - `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them or refused them. Fail-open adapters propagate it.
-- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; when a handler answers a protected tool's tool call with a `Command`; when a synchronous handler under an async client returns a value after calling `call_next()`; and when every outcome thread is busy, so a queued check's handlers cannot start.
+- `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when it calls `ctx.respond(None)`; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; when a handler answers a protected tool's tool call with a `Command`; when a synchronous handler under an async client returns a value after calling `call_next()`; and when every outcome thread is busy, so a queued check's handlers cannot start.
 
 `PromptBlockedException` and `BatchPromptBlockedException` remain deprecated
 exports in 0.7.0. At runtime they are the same objects as

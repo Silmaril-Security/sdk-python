@@ -10,10 +10,11 @@
   the Deep Agents middleware run each triggered outcome's `(ctx, call_next)`
   handler, which can continue, replace the result, or raise. A rule without a
   prompt handles the built-in outcome of its slug; the deployment decides which
-  slugs clash with built-in outcomes. A triggered outcome without a handler,
-  declared or not, blocks before any handler runs; otherwise handlers run rules without a prompt
-  first, then custom outcomes, each as declared, and one that returns nothing
-  without calling `call_next()` leaves the block standing.
+  slugs clash with built-in outcomes. A triggered outcome no rule declares
+  blocks before any handler runs; otherwise handlers run rules without a
+  prompt first, then custom outcomes, each as declared, a rule without a
+  handler blocks at its place, and one that returns nothing without calling
+  `call_next()` leaves the block standing.
   `AsyncFirewall` and the async adapters accept `async def` handlers.
   `ctx.respond(content)` builds an adapter's own reply, and a LangGraph
   `Command` can be returned as the model's turn in Deep Agents.
@@ -23,9 +24,8 @@
   version 1 of the classify API. Only HTTP 404, 405, or a 403 with API
   Gateway's missing-route answer means the deployment lacks version 2; any
   other 403 stays `SilmarilApiError`. A 422 refuses custom outcomes when its
-  `detail`, or its `message` when it has no `detail`, contains the word
-  `outcome` or `outcomes` in any case, or a validation error's `loc` names
-  `outcomes`.
+  `detail` contains the word `outcome` or `outcomes` in any case, or a
+  validation error's `loc` names `outcomes`.
 - A call without a hook raises `ValueError` while a custom outcome is limited
   to hooks, as does a `classify_batch()` item without one. A rule without a
   prompt that is limited to hooks is not applied on such a call.
@@ -45,8 +45,9 @@
   it. Cancelled checks' queued classifications still finish and report to
   `on_classify`.
 - A malformed `outcomes` field is an `OutcomesCompatibilityError` when the call
-  sent outcomes and is ignored when it did not; an `outcome` that is not text
-  is read as none. `ctx.respond(None)` raises `FirewallMiddlewareError`.
+  sent outcomes. When it did not, the field and the response's `outcome` are
+  ignored, so the block stands. An `outcome` that is not text is read as none.
+  `ctx.respond(None)` raises `FirewallMiddlewareError`.
 - A handler's reply is returned by the protected runnable it was raised for.
   A protected model called inside a protected tool does not take the tool's
   reply as its own answer.

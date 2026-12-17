@@ -212,18 +212,18 @@ def triggered_outcomes(result: BlockResult) -> tuple[str, ...]:
 
 
 def dispatch_order(rules: Rules, result: BlockResult) -> tuple[str, ...]:
-    """The order handlers run in: outcomes without a handler, declared or not, which block
-    before any handler, then built-in outcomes and then custom ones, each as declared.
+    """The order handlers run in: outcomes no rule declares, which block before any
+    handler, then built-in outcomes and then custom ones, each as declared.
 
-    A rule without a prompt handles a built-in outcome. The verdict only
-    selects which outcomes triggered.
+    A rule without a prompt handles a built-in outcome, and a rule without a
+    handler blocks at its place. The verdict only selects which outcomes triggered.
     """
     triggered = triggered_outcomes(result)
-    handled = {slug: rule for slug, rule in rules.items() if rule.handler is not None and slug in triggered}
-    blocking = [slug for slug in dict.fromkeys(triggered) if slug not in handled]
-    builtin = [slug for slug, rule in handled.items() if rule.prompt is None]
-    custom = [slug for slug, rule in handled.items() if rule.prompt is not None]
-    return (*blocking, *builtin, *custom)
+    declared = {slug: rule for slug, rule in rules.items() if slug in triggered}
+    undeclared = [slug for slug in triggered if slug not in declared]
+    builtin = [slug for slug, rule in declared.items() if rule.prompt is None]
+    custom = [slug for slug, rule in declared.items() if rule.prompt is not None]
+    return (*undeclared, *builtin, *custom)
 
 
 def _ends_before_handlers(result: BlockResult, triggered: tuple[str, ...]) -> bool:

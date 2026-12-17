@@ -251,10 +251,19 @@ async def test_an_outcome_no_rule_declares_blocks_before_any_handler_runs(kind):
     assert seen == []
 
 
+def _blocks(ctx: Any, _call_next: Any) -> Any:
+    return ctx.block()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_declared_outcome_without_a_handler_blocks_before_any_handler_runs(kind):
+@pytest.mark.parametrize("refund_fraud", ["Fabricated refund claims.", {"prompt": "Fabricated refund claims.", "handler": _blocks}])
+async def test_a_built_in_outcomes_handler_runs_before_a_custom_outcome_declared_without_a_handler(kind, refund_fraud):
     seen: list[str] = []
+
+    def replies(ctx: Any, _call_next: Any) -> Any:
+        seen.append(ctx.outcome)
+        return ctx.respond("reply")
 
     def catches(ctx: Any, call_next: Any) -> Any:
         seen.append(ctx.outcome)
@@ -270,18 +279,65 @@ async def test_a_declared_outcome_without_a_handler_blocks_before_any_handler_ru
         except FirewallBlockedException:
             return "fallback"
 
-    runtime = connect(
+    for handler, expected in [(replies, "reply"), (catches if kind == "sync" else catches_async, "fallback")]:
+        runtime = connect(
+            kind,
+            [triggered("secret_exposure", "refund_fraud")],
+            outcomes={"refund_fraud": refund_fraud, "secret_exposure": {"handler": handler}},
+        )
+        assert await runtime.call("protect", operation(kind), text="event") == expected
+    assert seen == ["secret_exposure", "secret_exposure"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_built_in_outcomes_handler_may_throw_or_log_and_continue_before_a_plain_custom_rule_blocks(kind):
+    class SecurityPolicyError(Exception):
+        pass
+
+    def throws(_ctx: Any, _call_next: Any) -> Any:
+        raise SecurityPolicyError("secrets")
+
+    throwing = connect(
         kind,
         [triggered("secret_exposure", "refund_fraud")],
-        outcomes={
-            "refund_fraud": "Fabricated refund claims.",
-            "secret_exposure": {"handler": catches if kind == "sync" else catches_async},
-        },
+        outcomes={"refund_fraud": "Fabricated refund claims.", "secret_exposure": {"handler": throws}},
     )
+    with pytest.raises(SecurityPolicyError):
+        await throwing.call("protect", operation(kind), text="event")
 
+    logged: list[str] = []
+    logging = connect(
+        kind,
+        [triggered("code_generation", "refund_fraud")],
+        outcomes={"refund_fraud": "Fabricated refund claims.", "code_generation": {"handler": continuing(kind, logged)}},
+    )
     with pytest.raises(FirewallBlockedException):
-        await runtime.call("protect", operation(kind), text="event")
-    assert seen == []
+        await logging.call("protect", operation(kind), text="event")
+    assert logged == ["code_generation"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_custom_outcomes_run_as_declared_each_without_a_handler_blocking_at_its_place(kind):
+    def replies(ctx: Any, _call_next: Any) -> Any:
+        return ctx.respond("reply")
+
+    replying = {"prompt": "Copies model outputs.", "handler": replies}
+    reply_first = connect(
+        kind,
+        [triggered("refund_fraud", "model_distillation")],
+        outcomes={"model_distillation": replying, "refund_fraud": "Fabricated refund claims."},
+    )
+    assert await reply_first.call("protect", operation(kind), text="event") == "reply"
+
+    block_first = connect(
+        kind,
+        [triggered("refund_fraud", "model_distillation")],
+        outcomes={"refund_fraud": "Fabricated refund claims.", "model_distillation": replying},
+    )
+    with pytest.raises(FirewallBlockedException):
+        await block_first.call("protect", operation(kind), text="event")
 
 
 @pytest.mark.asyncio
@@ -791,9 +847,6 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
         refused = connect(kind, [(422, {"detail": detail})], outcomes={"scraping": SCRAPING})
         with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
             await refused.call("classify", "event")
-    refused = connect(kind, [(422, {"message": "Custom outcomes are not accepted here"})], outcomes={"scraping": SCRAPING})
-    with pytest.raises(OutcomesCompatibilityError, match="refused the request"):
-        await refused.call("classify", "event")
 
     echoed = '{"detail": [{"loc": ["body", "text"], "input": {"outcomes": {"scraping": "x"}}}]}'
     for outcomes, body in [
@@ -1822,7 +1875,18 @@ def test_a_malformed_outcomes_field_is_unevaluated_outcomes_only_when_outcomes_w
     with pytest.raises(FirewallBlockedException) as blocked:
         plain.client.classify("event")
 
+    assert blocked.value.result.outcome is None
     assert blocked.value.result.outcomes is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_ignored_malformed_outcomes_field_blocks_though_the_primary_outcomes_handler_would_continue(kind):
+    reply = (200, results(model_block(outcome="prompt_attack", outcomes={"prompt_attack": 1, "tenant_default": 1})))
+    runtime = connect(kind, [reply], outcomes={"prompt_attack": {"handler": continuing(kind, [])}})
+
+    with pytest.raises(FirewallBlockedException):
+        await runtime.call("protect", operation(kind), text="event")
 
 
 @pytest.mark.asyncio
@@ -1859,8 +1923,8 @@ def test_a_flush_returns_when_the_loop_of_a_held_decision_closes_while_it_waits(
     ("body", "refused"),
     [
         ('{"detail": "Outcomes exceed 16 rules", "message": 42}', True),
-        ('{"detail": null, "message": "Outcomes are not accepted"}', True),
-        ('{"message": "outcomes are not accepted"}', True),
+        ('{"detail": null, "message": "Outcomes are not accepted"}', False),
+        ('{"message": "outcomes are not accepted"}', False),
         ('{"detail": {"reason": "x"}, "message": "outcomes are not accepted"}', False),
         ('{"detail": 5, "message": "outcomes are not accepted"}', False),
         ('{"detail": "", "message": "outcomes are not accepted"}', False),

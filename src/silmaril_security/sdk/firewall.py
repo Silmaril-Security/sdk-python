@@ -169,12 +169,11 @@ def _block_result_from_json(
         source=item.get("source"),
         confidence=item.get("confidence"),
         severity=item.get("severity"),
-        outcome=item.get("outcome") if isinstance(item.get("outcome"), str) else None,
         governance=_governance_decision_from_json(item.get("governance")),
         model_id=item.get("model_id"),
         review=review,
         mode=mode,
-        outcomes=_triggered_outcomes_from_json(item, outcomes_sent),
+        **_triggered_outcomes_from_json(item, outcomes_sent),
     )
 
 
@@ -194,12 +193,7 @@ def _refused_outcomes(
         return None
     if not isinstance(refusal, Mapping):
         return None
-    detail = refusal.get("detail")
-    if detail is None:
-        detail = refusal.get("message")
-        if not isinstance(detail, str):
-            return None
-    if not _names_outcomes(detail):
+    if not _names_outcomes(refusal.get("detail")):
         return None
     return OutcomesCompatibilityError(f"the deployment refused the request: {error.body[:300]}")
 
@@ -213,15 +207,19 @@ def _names_outcomes(detail: Any) -> bool:
     )
 
 
-def _triggered_outcomes_from_json(item: Mapping[str, Any], outcomes_sent: bool) -> tuple[str, ...] | None:
+def _triggered_outcomes_from_json(item: Mapping[str, Any], outcomes_sent: bool) -> dict[str, Any]:
+    outcome = item.get("outcome")
     outcomes = item.get("outcomes")
-    if outcomes is None:
-        return None
-    if not isinstance(outcomes, list | tuple) or not all(isinstance(slug, str) for slug in outcomes):
+    if outcomes is not None and (
+        not isinstance(outcomes, list | tuple) or not all(isinstance(slug, str) for slug in outcomes)
+    ):
         if outcomes_sent:
             raise OutcomesCompatibilityError("the response's outcomes field is not a list of strings or null")
-        return None
-    return tuple(outcomes)
+        return {"outcome": None, "outcomes": None}
+    return {
+        "outcome": outcome if isinstance(outcome, str) else None,
+        "outcomes": None if outcomes is None else tuple(outcomes),
+    }
 
 
 def _block_results(
