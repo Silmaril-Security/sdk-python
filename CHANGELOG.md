@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Use the published SDK 1.1.0 pin in the README so the outcomes constructor examples work.
+
 ## 1.1.0
 
 - Add custom outcomes (Classify contract 2.1.0). Rules are set with `outcomes`
