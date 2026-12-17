@@ -933,10 +933,10 @@ config, adds SDK reconstruction metadata, and renames blocking exceptions to
 
 ## LangChain
 
-Install the optional extra:
+Install the optional extra and the OpenAI provider used in the example:
 
 ```sh
-pip install "silmaril-security-sdk[langchain]"
+pip install "silmaril-security-sdk[langchain]" langchain-openai
 ```
 
 Protect the model or tool once at its invocation boundary:

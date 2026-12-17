@@ -60,6 +60,9 @@
 - Deprecate `classify_batch()`, which now emits `DeprecationWarning`. Send one
   `classify()` per input. On a client with custom outcomes it raises
   `OutcomesCompatibilityError`, because a batch cannot carry them.
+## 1.0.12
+
+- Include the OpenAI provider dependency in the LangChain example installation.
 
 ## 1.0.11
 
