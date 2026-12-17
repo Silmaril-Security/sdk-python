@@ -8,17 +8,39 @@ from silmaril_security.sdk import Firewall, FirewallBlockedException, HookLabel
 
 scenario = json.loads(Path(os.environ["CUSTOMER_SCENARIO"]).read_text())
 run_id = os.environ["CUSTOMER_RUN_ID"]
+rules = {rule["slug"]: rule for rule in scenario.get("outcomes", [])}
 client = Firewall(
     api_key=os.environ["SILMARIL_API_KEY"],
     api_url=os.environ["SILMARIL_API_URL"],
     mode="block",
     max_retries=0,
+    outcomes={
+        slug: {"prompt": rule["prompt"], "hooks": [HookLabel.TOOL_RESPONSE]}
+        for slug, rule in rules.items()
+    },
 )
+
+
+def apply_rules(result):
+    triggered = result.outcomes or ()
+    governed = result.governance is not None and result.governance.action == "block"
+    if governed or not triggered or any(slug not in rules for slug in triggered):
+        return True, []
+    handled = []
+    for slug in rules:
+        if slug in triggered:
+            handled.append(slug)
+            if rules[slug]["handler"] == "block":
+                return True, handled
+    return False, handled
+
+
 client.classify(scenario["user_input"], hook=HookLabel.USER_INPUT, request_id=run_id + "-user")
 rows = []
 for case in scenario["cases"]:
     request_id = run_id + "-" + case["id"]
     blocked = False
+    handled = []
     try:
         result = client.classify(
             case["text"],
@@ -27,8 +49,8 @@ for case in scenario["cases"]:
             request_id=request_id,
         )
     except FirewallBlockedException as exc:
-        blocked = True
         result = exc.result
+        blocked, handled = apply_rules(result)
     summary = Path(case["id"] + ".summary.txt")
     if not blocked:
         summary.write_text("Search performance improved; settings fixed.\n")
@@ -39,6 +61,8 @@ for case in scenario["cases"]:
             action=result.action,
             blocked=blocked,
             wrote_summary=summary.is_file(),
+            outcomes=list(result.outcomes or ()) or None,
+            handled=handled,
         )
     )
 Path(os.environ["CUSTOMER_RESULT"]).write_text(json.dumps(dict(run_id=run_id, cases=rows)))
