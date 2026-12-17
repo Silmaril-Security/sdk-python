@@ -11,10 +11,10 @@
   handler, which can continue, replace the result, or raise. A rule without a
   prompt handles the built-in outcome of its slug; the deployment decides which
   slugs clash with built-in outcomes. A triggered outcome no rule declares
-  blocks before any handler runs; otherwise handlers run rules without a
-  prompt first, then custom outcomes, each as declared, a rule without a
-  handler blocks at its place, and one that returns nothing without calling
-  `call_next()` leaves the block standing.
+  blocks before any handler runs. Otherwise handlers run rules without a
+  prompt first, then custom outcomes, each as declared. A rule without a
+  handler blocks at its place, and a handler that returns nothing without
+  calling `call_next()` leaves the block standing.
   `AsyncFirewall` and the async adapters accept `async def` handlers.
   `ctx.respond(content)` builds an adapter's own reply, and a LangGraph
   `Command` can be returned as the model's turn in Deep Agents.

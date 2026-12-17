@@ -307,13 +307,13 @@ async def test_a_built_in_outcomes_handler_may_throw_or_log_and_continue_before_
         await throwing.call("protect", operation(kind), text="event")
 
     logged: list[str] = []
-    logging = connect(
+    continuing_first = connect(
         kind,
         [triggered("code_generation", "refund_fraud")],
         outcomes={"refund_fraud": "Fabricated refund claims.", "code_generation": {"handler": continuing(kind, logged)}},
     )
     with pytest.raises(FirewallBlockedException):
-        await logging.call("protect", operation(kind), text="event")
+        await continuing_first.call("protect", operation(kind), text="event")
     assert logged == ["code_generation"]
 
 

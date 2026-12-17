@@ -164,6 +164,7 @@ def _block_result_from_json(
 ) -> BlockResult:
     if not isinstance(item, Mapping) or not isinstance(item.get("action"), str):
         raise ValueError("Firewall: backend result missing required 'action' string")
+    outcome, outcomes = _triggered_outcomes_from_json(item, outcomes_sent)
     return BlockResult(
         action="allow" if item["action"] == "allow" else "block",
         source=item.get("source"),
@@ -173,7 +174,8 @@ def _block_result_from_json(
         model_id=item.get("model_id"),
         review=review,
         mode=mode,
-        **_triggered_outcomes_from_json(item, outcomes_sent),
+        outcome=outcome,
+        outcomes=outcomes,
     )
 
 
@@ -207,7 +209,9 @@ def _names_outcomes(detail: Any) -> bool:
     )
 
 
-def _triggered_outcomes_from_json(item: Mapping[str, Any], outcomes_sent: bool) -> dict[str, Any]:
+def _triggered_outcomes_from_json(
+    item: Mapping[str, Any], outcomes_sent: bool
+) -> tuple[str | None, tuple[str, ...] | None]:
     outcome = item.get("outcome")
     outcomes = item.get("outcomes")
     if outcomes is not None and (
@@ -215,11 +219,8 @@ def _triggered_outcomes_from_json(item: Mapping[str, Any], outcomes_sent: bool) 
     ):
         if outcomes_sent:
             raise OutcomesCompatibilityError("the response's outcomes field is not a list of strings or null")
-        return {"outcome": None, "outcomes": None}
-    return {
-        "outcome": outcome if isinstance(outcome, str) else None,
-        "outcomes": None if outcomes is None else tuple(outcomes),
-    }
+        return None, None
+    return (outcome if isinstance(outcome, str) else None), (None if outcomes is None else tuple(outcomes))
 
 
 def _block_results(

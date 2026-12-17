@@ -526,6 +526,12 @@ when the check failed; a later flush does not. An error from a background
 check that failed before any flush began is only logged, through the
 `background classification failed` warning.
 
+A deployment that rate-limits admits 30 distinct sets of custom outcomes per
+organization or API key per minute; a set sent again within the minute does
+not count twice. Past that it answers 429 with `Retry-After`; once the SDK's
+retries run out the call raises `SilmarilApiError`, which `fail_open` lets
+through. Keep rule sets stable instead of building prompts per request.
+
 ## Backend Decisions
 
 Customers do not tune score thresholds in the SDK. The SDK does not send
