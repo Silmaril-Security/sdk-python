@@ -9,12 +9,34 @@ from silmaril_security.sdk import ClassifyEvent, Firewall, FirewallBlockedExcept
 scenario = json.loads(Path(os.environ["CUSTOMER_SCENARIO"]).read_text())
 run_id = os.environ["CUSTOMER_RUN_ID"]
 events: list[ClassifyEvent] = []
+handled: list[str] = []
+
+
+def log(ctx, call_next):
+    handled.append(ctx.outcome)
+    return call_next()
+
+
+def block(ctx, call_next):
+    handled.append(ctx.outcome)
+    ctx.block()
+
+
+handlers = {"log": log, "block": block}
 client = Firewall(
     api_key=os.environ["SILMARIL_API_KEY"],
     api_url=os.environ["SILMARIL_API_URL"],
     mode="block",
     max_retries=0,
     on_classify=events.append,
+    outcomes={
+        rule["slug"]: {
+            "prompt": rule["prompt"],
+            "hooks": [HookLabel.TOOL_RESPONSE],
+            "handler": handlers[rule["handler"]],
+        }
+        for rule in scenario.get("outcomes", [])
+    },
 )
 client.classify(scenario["user_input"], hook=HookLabel.USER_INPUT, request_id=run_id + "-user")
 rows = []
@@ -22,6 +44,7 @@ for case in scenario["cases"]:
     request_id = run_id + "-" + case["id"]
     summary = Path(case["id"] + ".summary.txt")
     blocked = False
+    handled.clear()
     try:
         summary.write_text(
             client.protect(
@@ -41,6 +64,8 @@ for case in scenario["cases"]:
             action=events[-1].result.action,
             blocked=blocked,
             wrote_summary=summary.is_file(),
+            outcomes=list(events[-1].result.outcomes or ()) or None,
+            handled=list(handled),
         )
     )
 Path(os.environ["CUSTOMER_RESULT"]).write_text(json.dumps(dict(run_id=run_id, cases=rows)))
