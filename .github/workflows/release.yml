@@ -322,7 +322,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Silmaril-Security/SilmarilCustomerTests
-          ref: e1b803d978adb460296d9d874d7810647d9d4bd2
+          ref: c5b23a4e12010e0b13a1bbb183bc36cf110c68d2
           token: ${{ steps.reader.outputs.token }}
           path: _customer
           persist-credentials: false
@@ -345,7 +345,7 @@ jobs:
           artifact: ${{ steps.package.outputs.path }}
           consumer: customer/${{ matrix.consumer }}
           source-sha: ${{ github.sha }}
-          framework-sha: e1b803d978adb460296d9d874d7810647d9d4bd2
+          framework-sha: c5b23a4e12010e0b13a1bbb183bc36cf110c68d2
         env:
           SILMARIL_API_URL: ${{ secrets.CUSTOMER_API_URL }}
           SILMARIL_API_KEY: ${{ secrets.CUSTOMER_API_KEY }}

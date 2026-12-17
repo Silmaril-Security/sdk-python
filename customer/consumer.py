@@ -22,7 +22,7 @@ client = Firewall(
 
 
 def apply_rules(result):
-    triggered = result.outcomes or ()
+    triggered = {*(result.outcomes or ()), *filter(None, [result.outcome])}
     governed = result.governance is not None and result.governance.action == "block"
     if governed or not triggered or any(slug not in rules for slug in triggered):
         return True, []
