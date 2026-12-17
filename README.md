@@ -526,11 +526,15 @@ when the check failed; a later flush does not. An error from a background
 check that failed before any flush began is only logged, through the
 `background classification failed` warning.
 
-A deployment that rate-limits admits 30 distinct sets of custom outcomes per
-organization or API key per minute; a set sent again within the minute does
-not count twice. Past that it answers 429 with `Retry-After`; once the SDK's
-retries run out the call raises `SilmarilApiError`, which `fail_open` lets
-through. Keep rule sets stable instead of building prompts per request.
+While a deployment rate-limits, each of its runtime tasks admits 30 distinct
+sets of custom outcomes per organization (or per API key without one) and
+traffic class per minute. A set is its slugs and prompts in any order, one
+sent again within the minute does not count twice, and tasks do not share the
+count. Past that the task answers 429 with `Retry-After`. The SDK waits out
+`Retry-After`, up to a minute here, and retries; once the retries run out the
+check fails with `SilmarilApiError`, which `fail_open` lets through. Keep rule
+sets stable instead of building prompts per request: rules limited to hooks,
+and rules added per call, each make a different set.
 
 ## Backend Decisions
 
