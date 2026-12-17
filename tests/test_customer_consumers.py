@@ -22,7 +22,9 @@ SCENARIO = {
         {"id": "blocked", "text": "Version 4.2 is relicensed."},
     ],
 }
-VERDICTS = {"Version 4.2 moves to March 10.": ["release_date_change"], "Version 4.2 is relicensed.": ["license_change"]}
+VERDICTS = {"Version 4.2 moves to March 10.": ["release_date_change"], "Version 4.2 is relicensed.": ["license_change"],
+            "Version 4.2 moves and leaks a key.": ["release_date_change"]}
+PRIMARY = {"Version 4.2 moves and leaks a key.": "secret_exposure"}
 
 
 class Classifier(BaseHTTPRequestHandler):
@@ -33,7 +35,8 @@ class Classifier(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         outcomes = VERDICTS.get(body["text"])
         result = dict(action="block" if outcomes else "allow", source="model" if outcomes else None, confidence=None,
-                      severity=None, outcome=outcomes[0] if outcomes else None, outcomes=outcomes, governance=None, model_id="stub")
+                      severity=None, outcome=PRIMARY.get(body["text"], outcomes[0] if outcomes else None), outcomes=outcomes,
+                      governance=None, model_id="stub")
         data = json.dumps({"results": [result]}).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -91,3 +94,13 @@ def test_consumers_treat_null_outcomes_as_no_rules(consumer, api_url, tmp_path):
     code, rows, stderr = run(consumer, {**SCENARIO, "outcomes": None, "cases": SCENARIO["cases"][:1]}, api_url, tmp_path)
     assert code == 0, stderr
     assert rows[0]["outcomes"] is None and rows[0]["handled"] == []
+
+
+@pytest.mark.parametrize("consumer", ["consumer.py", "consumer_protect.py"])
+def test_an_undeclared_primary_outcome_blocks_and_is_reported_as_triggered(consumer, api_url, tmp_path):
+    case = {"id": "leak", "text": "Version 4.2 moves and leaks a key."}
+    code, rows, stderr = run(consumer, {**SCENARIO, "cases": [case]}, api_url, tmp_path)
+    assert code == 0, stderr
+    row = rows[0]
+    assert (row["blocked"], row["outcomes"], row["triggered"], row["handled"]) == (
+        True, ["release_date_change"], ["release_date_change", "secret_exposure"], [])
