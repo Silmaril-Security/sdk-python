@@ -1,9 +1,10 @@
 # Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-"""Client rule of classify contract 2.0.0."""
+"""Client rule of classify contract 2.1.0."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +19,18 @@ _MODEL_LABELS = ("BENIGN", "MALICIOUS")
 def is_fallback_status(status: int) -> bool:
     """Return whether a v2 response indicates that the legacy route is required."""
     return status in FALLBACK_STATUS_CODES
+
+
+def is_missing_route(status: int, body: str) -> bool:
+    if status in {404, 405}:
+        return True
+    if status != 403:
+        return False
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(answer, Mapping) and answer.get("message") == "Missing Authentication Token"
 
 
 @dataclass
@@ -87,14 +100,15 @@ def _adapt_v1_result(item: Mapping[str, Any]) -> dict[str, Any]:
         isinstance(governance, Mapping) and governance.get("action") == "block"
     )
     model_blocks = blocks and label == "MALICIOUS"
+    primary = item.get("primary_outcome") if model_blocks and item.get("outcome_scores") else None
+    outcome = primary if isinstance(primary, str) else None
     return {
         "action": "block" if blocks else "allow",
         "source": "model" if model_blocks else "governance" if blocks else None,
         "confidence": None,
         "severity": None,
-        "outcome": (
-            item.get("primary_outcome") if model_blocks and item.get("outcome_scores") else None
-        ),
+        "outcome": outcome,
+        "outcomes": None if outcome is None else [outcome],
         "governance": governance,
         "model_id": item.get("model_id"),
     }

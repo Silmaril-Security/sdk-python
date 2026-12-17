@@ -12,11 +12,16 @@ from typing import Any
 
 MAX_REMEMBERED = 1024
 
-VerdictKey = tuple[str, str, str, str | None]
+VerdictKey = tuple[str, str, str, str | None, str | None]
 
 
-def verdict_key(conversation: str | None, message: Any, mode: str | None) -> VerdictKey | None:
-    """Identify a message by conversation, message id, content and local mode, or None when unidentifiable."""
+def verdict_key(
+    conversation: str | None, message: Any, mode: str | None, outcomes_hash: str | None = None
+) -> VerdictKey | None:
+    """Identify a message by conversation, message id, content, local mode and the rules it was checked under.
+
+    None when the message cannot be identified.
+    """
     message_id = getattr(message, "id", None)
     if not conversation or not isinstance(message_id, str) or not message_id:
         return None
@@ -24,7 +29,8 @@ def verdict_key(conversation: str | None, message: Any, mode: str | None) -> Ver
         payload = json.dumps([message.content, message.additional_kwargs], sort_keys=True)
     except (TypeError, ValueError):
         return None
-    return conversation, message_id, hashlib.sha256(payload.encode("ascii")).hexdigest(), mode
+    digest = hashlib.sha256(payload.encode("ascii")).hexdigest()
+    return conversation, message_id, digest, mode, outcomes_hash
 
 
 class VerdictCache:
