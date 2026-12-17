@@ -22,6 +22,10 @@ def block(ctx, call_next):
     ctx.block()
 
 
+def triggered(result):
+    return list(dict.fromkeys([*(result.outcomes or ()), *filter(None, [result.outcome])]))
+
+
 handlers = {"log": log, "block": block}
 client = Firewall(
     api_key=os.environ["SILMARIL_API_KEY"],
@@ -45,6 +49,7 @@ for case in scenario["cases"]:
     summary = Path(case["id"] + ".summary.txt")
     blocked = False
     handled.clear()
+    reported = len(events)
     try:
         summary.write_text(
             client.protect(
@@ -57,6 +62,8 @@ for case in scenario["cases"]:
         )
     except FirewallBlockedException:
         blocked = True
+    if len(events) == reported:
+        raise RuntimeError("protect() reported no verdict for this case")
     rows.append(
         dict(
             id=case["id"],
@@ -64,7 +71,7 @@ for case in scenario["cases"]:
             action=events[-1].result.action,
             blocked=blocked,
             wrote_summary=summary.is_file(),
-            outcomes=list(events[-1].result.outcomes or ()) or None,
+            outcomes=triggered(events[-1].result) or None,
             handled=list(handled),
         )
     )

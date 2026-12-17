@@ -9,6 +9,8 @@ from silmaril_security.sdk import Firewall, FirewallBlockedException, HookLabel
 scenario = json.loads(Path(os.environ["CUSTOMER_SCENARIO"]).read_text())
 run_id = os.environ["CUSTOMER_RUN_ID"]
 rules = {rule["slug"]: rule for rule in scenario.get("outcomes", [])}
+if any(not rule.get("prompt") or rule.get("handler") not in ("log", "block") for rule in rules.values()):
+    raise ValueError("Scenario rules must be custom outcomes handled by log or block")
 client = Firewall(
     api_key=os.environ["SILMARIL_API_KEY"],
     api_url=os.environ["SILMARIL_API_URL"],
@@ -21,14 +23,18 @@ client = Firewall(
 )
 
 
+def triggered(result):
+    return list(dict.fromkeys([*(result.outcomes or ()), *filter(None, [result.outcome])]))
+
+
 def apply_rules(result):
-    triggered = {*(result.outcomes or ()), *filter(None, [result.outcome])}
+    named = triggered(result)
     governed = result.governance is not None and result.governance.action == "block"
-    if governed or not triggered or any(slug not in rules for slug in triggered):
+    if governed or not named or any(slug not in rules for slug in named):
         return True, []
     handled = []
     for slug in rules:
-        if slug in triggered:
+        if slug in named:
             handled.append(slug)
             if rules[slug]["handler"] == "block":
                 return True, handled
@@ -61,7 +67,7 @@ for case in scenario["cases"]:
             action=result.action,
             blocked=blocked,
             wrote_summary=summary.is_file(),
-            outcomes=list(result.outcomes or ()) or None,
+            outcomes=triggered(result) or None,
             handled=handled,
         )
     )
