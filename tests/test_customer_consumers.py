@@ -48,20 +48,22 @@ def api_url():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
+    server.server_close()
 
 
 def run(consumer, scenario, api_url, tmp_path):
     (tmp_path / "scenario.json").write_text(json.dumps(scenario))
     env = {**os.environ, "CUSTOMER_SCENARIO": str(tmp_path / "scenario.json"), "CUSTOMER_RESULT": str(tmp_path / "result.json"),
            "CUSTOMER_RUN_ID": "run", "SILMARIL_API_KEY": "test", "SILMARIL_API_URL": api_url}
-    completed = subprocess.run([sys.executable, str(CUSTOMER / consumer)], cwd=tmp_path, env=env, capture_output=True, timeout=60)
-    return completed.returncode, completed.returncode == 0 and json.loads((tmp_path / "result.json").read_text())["cases"]
+    completed = subprocess.run([sys.executable, str(CUSTOMER / consumer)], cwd=tmp_path, env=env, capture_output=True, timeout=30)
+    rows = completed.returncode == 0 and json.loads((tmp_path / "result.json").read_text())["cases"]
+    return completed.returncode, rows, completed.stderr.decode()
 
 
 @pytest.mark.parametrize("consumer", ["consumer.py", "consumer_protect.py"])
 def test_consumers_apply_the_scenario_rules_the_same_way(consumer, api_url, tmp_path):
-    code, rows = run(consumer, SCENARIO, api_url, tmp_path)
-    assert code == 0
+    code, rows, stderr = run(consumer, SCENARIO, api_url, tmp_path)
+    assert code == 0, stderr
     assert [(row["id"], row["blocked"], row["wrote_summary"], row["outcomes"], row["handled"]) for row in rows] == [
         ("benign", False, True, None, []),
         ("logged", False, True, ["release_date_change"], ["release_date_change"]),
@@ -79,5 +81,13 @@ def test_consumers_apply_the_scenario_rules_the_same_way(consumer, api_url, tmp_
 ])
 def test_consumers_refuse_a_malformed_scenario_at_load(consumer, rule, api_url, tmp_path):
     scenario = {**SCENARIO, "outcomes": [SCENARIO["outcomes"][0], rule]}
-    code, _ = run(consumer, scenario, api_url, tmp_path)
+    code, _, stderr = run(consumer, scenario, api_url, tmp_path)
     assert code != 0
+    assert "Scenario rules must be custom outcomes with unique slugs" in stderr
+
+
+@pytest.mark.parametrize("consumer", ["consumer.py", "consumer_protect.py"])
+def test_consumers_treat_null_outcomes_as_no_rules(consumer, api_url, tmp_path):
+    code, rows, stderr = run(consumer, {**SCENARIO, "outcomes": None, "cases": SCENARIO["cases"][:1]}, api_url, tmp_path)
+    assert code == 0, stderr
+    assert rows[0]["outcomes"] is None and rows[0]["handled"] == []

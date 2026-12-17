@@ -8,7 +8,7 @@ from silmaril_security.sdk import Firewall, FirewallBlockedException, HookLabel
 
 scenario = json.loads(Path(os.environ["CUSTOMER_SCENARIO"]).read_text())
 run_id = os.environ["CUSTOMER_RUN_ID"]
-declared = scenario.get("outcomes", [])
+declared = scenario.get("outcomes") or []
 
 
 def valid(rule):

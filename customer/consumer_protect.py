@@ -31,7 +31,7 @@ def reported(result):
 
 
 handlers = {"log": log, "block": block}
-declared = scenario.get("outcomes", [])
+declared = scenario.get("outcomes") or []
 if not all(valid(rule) for rule in declared) or len({rule["slug"] for rule in declared}) != len(declared):
     raise ValueError("Scenario rules must be custom outcomes with unique slugs, handled by log or block")
 client = Firewall(
