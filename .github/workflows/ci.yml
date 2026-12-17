@@ -89,7 +89,7 @@ jobs:
           python -m pip check
 
       - name: Ruff
-        run: ruff check src tests
+        run: ruff check src tests customer
 
       - name: Require configured integrations
         run: |
