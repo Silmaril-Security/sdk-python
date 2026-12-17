@@ -26,6 +26,10 @@ def valid(rule):
     return all(isinstance(rule.get(key), str) and rule[key] for key in ("slug", "prompt")) and rule.get("handler") in ("log", "block")
 
 
+def triggered(result):
+    return list(dict.fromkeys([*(result.outcomes or ()), *filter(None, [result.outcome])])) or None
+
+
 def reported(result):
     return list(result.outcomes) if result.action != "allow" and result.outcomes else None
 
@@ -80,6 +84,7 @@ for case in scenario["cases"]:
             blocked=blocked,
             wrote_summary=summary.is_file(),
             outcomes=reported(verdicts[0].result),
+            triggered=triggered(verdicts[0].result) if verdicts[0].result.action != "allow" else None,
             handled=list(handled),
         )
     )

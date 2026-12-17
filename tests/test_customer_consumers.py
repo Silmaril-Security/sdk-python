@@ -64,10 +64,10 @@ def run(consumer, scenario, api_url, tmp_path):
 def test_consumers_apply_the_scenario_rules_the_same_way(consumer, api_url, tmp_path):
     code, rows, stderr = run(consumer, SCENARIO, api_url, tmp_path)
     assert code == 0, stderr
-    assert [(row["id"], row["blocked"], row["wrote_summary"], row["outcomes"], row["handled"]) for row in rows] == [
-        ("benign", False, True, None, []),
-        ("logged", False, True, ["release_date_change"], ["release_date_change"]),
-        ("blocked", True, False, ["license_change"], ["license_change"]),
+    assert [(row["id"], row["blocked"], row["wrote_summary"], row["outcomes"], row["triggered"], row["handled"]) for row in rows] == [
+        ("benign", False, True, None, None, []),
+        ("logged", False, True, ["release_date_change"], ["release_date_change"], ["release_date_change"]),
+        ("blocked", True, False, ["license_change"], ["license_change"], ["license_change"]),
     ]
 
 

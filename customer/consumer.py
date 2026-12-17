@@ -31,7 +31,7 @@ client = Firewall(
 
 
 def triggered(result):
-    return list(dict.fromkeys([*(result.outcomes or ()), *filter(None, [result.outcome])]))
+    return list(dict.fromkeys([*(result.outcomes or ()), *filter(None, [result.outcome])])) or None
 
 
 def reported(result):
@@ -39,7 +39,7 @@ def reported(result):
 
 
 def apply_rules(result):
-    named = triggered(result)
+    named = triggered(result) or []
     governed = result.governance is not None and result.governance.action == "block"
     if governed or not named or any(slug not in rules for slug in named):
         return True, []
@@ -79,6 +79,7 @@ for case in scenario["cases"]:
             blocked=blocked,
             wrote_summary=summary.is_file(),
             outcomes=reported(result),
+            triggered=triggered(result) if result.action != "allow" else None,
             handled=handled,
         )
     )
