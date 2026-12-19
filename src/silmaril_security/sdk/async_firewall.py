@@ -19,7 +19,8 @@ from uuid import uuid4
 from silmaril_security.sdk._classify_contract import (
     ClassifyRoute,
     is_fallback_status,
-    is_missing_route,
+    pins_version_2,
+    raise_unless_fallback,
 )
 from silmaril_security.sdk._pending import (
     DEFAULT_MAX_CONCURRENT,
@@ -625,20 +626,19 @@ class AsyncFirewall(OutcomeLayers):
         mode: FirewallMode | None,
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
-        outcomes_sent = "outcomes" in payload
         decode = partial(
             _block_results,
             expected_length=expected_length,
             mode=mode,
             review=review,
-            outcomes_sent=outcomes_sent,
+            outcomes_sent="outcomes" in payload,
         )
         client = self._ensure_client()
         scope = _RequestScope()
         reset_scope = self._request_scopes.set((*self._request_scopes.get(), scope))
         self._begin_request()
         try:
-            version2 = outcomes_sent or not self._route.legacy
+            version2 = pins_version_2(payload) or not self._route.legacy
             request = self._build_request(
                 client,
                 self._route.v2_url if version2 else self._route.v1_url,
@@ -648,12 +648,7 @@ class AsyncFirewall(OutcomeLayers):
                 try:
                     return decode(await self._post_json(client, request))
                 except SilmarilApiError as error:
-                    if outcomes_sent and is_missing_route(error.status, error.body):
-                        raise OutcomesCompatibilityError(
-                            f"version 2 of the classify API answered HTTP {error.status}"
-                        ) from error
-                    if outcomes_sent or not is_fallback_status(error.status):
-                        raise
+                    raise_unless_fallback(payload, error)
                 request = self._build_request(client, self._route.v1_url, content=request.content)
             results = decode(await self._post_json(client, request))
             self._route.legacy = True
