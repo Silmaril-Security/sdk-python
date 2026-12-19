@@ -141,7 +141,9 @@ response is adapted to the same `BlockResult`, with `confidence` and
 result never allows what version 1 blocked. The client
 remembers a successful fallback and sends later calls straight to `/classify`
 for the rest of its lifetime. A call that sends custom outcomes never falls
-back; see [Deployments that do not evaluate custom outcomes](#deployments-that-do-not-evaluate-custom-outcomes). A successful response without a `results` key is
+back; see [Deployments that do not evaluate custom outcomes](#deployments-that-do-not-evaluate-custom-outcomes).
+A call with `"decision"` review never falls back either, as described under
+[Review](#review). A successful response without a `results` key is
 a version 1 response whichever path returned it, because an intermediary can
 route `/v2/classify` to the version 1 handler: the SDK adapts it the same way
 instead of rejecting it, and keeps calling `/v2/classify`. Every other status
@@ -245,7 +247,7 @@ Firewall(
     timeout: float = 10.0,                         # positive, finite request timeout in seconds
     mode: Literal["shadow", "warn", "block"] | None = None,
     shadow_mode: bool | None = None,               # deprecated legacy mapping
-    review: Literal["standard", "deep"] | None = None,  # omit to inherit AppConfig
+    review: Literal["standard", "deep", "decision"] | None = None,  # omit to inherit AppConfig
     on_classify: Callable[[ClassifyEvent], None] | None = None,
     session: requests.Session | None = None,       # optional custom requests session
     max_retries: int = 5,
@@ -260,7 +262,7 @@ AsyncFirewall(
     timeout: float = 10.0,
     mode: Literal["shadow", "warn", "block"] | None = None,
     shadow_mode: bool | None = None,
-    review: Literal["standard", "deep"] | None = None,
+    review: Literal["standard", "deep", "decision"] | None = None,
     on_classify: Callable[[ClassifyEvent], Awaitable[None] | None] | None = None,
     http_client: httpx.AsyncClient | None = None,  # caller-owned when provided
     max_retries: int = 5,
@@ -303,16 +305,17 @@ make the Firewall API key a default for their requests.
 | `outcome` | string, `None` | The predicted harm, on a model block that has one. |
 | `governance` | `GovernanceDecision`, `None` | The governance decision, described under [Governance](#governance). |
 | `model_id` | string, `None` | The identifier of the model release that classified the item, for provenance. |
-| `review` | `"standard"`, `"deep"`, `None` | The acknowledged review selection, described under [Review](#review). |
+| `review` | `"standard"`, `"deep"`, `"decision"`, `None` | The acknowledged review selection, described under [Review](#review). |
 | `mode` | `"shadow"`, `"warn"`, `"block"`, `None` | The requested mode, described under [Modes](#modes). |
 
 `confidence` and `severity` describe the Firewall's assessment of the item and
 are set only when that assessment is the reason for the block. They are `None`
 on an allow, on a block that came from a governance policy, on a block the
-Firewall reached without that assessment, and on every result from a runtime
-without `/v2/classify`. `source`, `confidence`, `severity`, and `outcome` are
-evidence: the SDK returns them as the server sent them, accepts values it does
-not know, and never enforces on them. Unknown response fields are ignored.
+Firewall reached without that assessment, on every result under `"decision"`
+review, and on every result from a runtime without `/v2/classify`. `source`,
+`confidence`, `severity`, and `outcome` are evidence: the SDK returns them as
+the server sent them, accepts values it does not know, and never enforces on
+them. Unknown response fields are ignored.
 
 Use Shadow or Warn when you want direct `classify()` calls to return a blocked
 decision for application routing instead of raising:
@@ -611,19 +614,27 @@ a `"block"` action. Only effective Block mode raises.
 
 ## Review
 
-Review selection is available starting with Python SDK 0.7.5. Deploy compatible
-Firewall support before using an explicit selection.
+Review selection is available starting with Python SDK 0.7.5, and
+`"decision"` starting with 1.2.0. Deploy compatible Firewall support before
+using an explicit selection.
 
-`review` selects the optional large-judge stage for one classify request.
-The only valid values are the exact strings `"standard"` and `"deep"`.
-`"standard"` disables that stage for the request. `"deep"` requests the
-existing second opinion on eligible Qwen threat candidates and does not force
-large-model execution on every event. `None` means that layer makes no
-selection. A per-call `review=None` inherits an explicit client setting and
-still sends it. The SDK omits the wire field only when neither the client nor
-the call has an explicit selection, so the selected tenant/surface AppConfig
-`threat_judge.enabled` remains authoritative. When a judge stays configured,
-`enabled: false` is the
+`review` selects how much of the Firewall reviews one classify request.
+The only valid values are the exact strings `"standard"`, `"deep"`, and
+`"decision"`.
+
+- `"standard"` runs the cascade without the large judge.
+- `"deep"` also asks the judge for a second opinion on eligible threat
+  candidates. It does not force large-model execution on every event.
+- `"decision"` has the decision model answer for every item, including one
+  the fast first stage would pass, and runs no judge. Results under it carry
+  no `confidence` or `severity`. Any caller can request it, with no tenant
+  setting, and it needs Firewall contract 2.2.0 or later.
+
+`None` means that layer makes no selection. A per-call `review=None` inherits
+an explicit client setting and still sends it. The SDK omits the wire field
+only when neither the client nor the call has an explicit selection, so the
+selected tenant/surface AppConfig `threat_judge.enabled` remains
+authoritative. When a judge stays configured, `enabled: false` is the
 overridable server default, and an authenticated client may still request
 `"deep"`. Removing the judge configuration prevents deep requests. The SDK
 never fills an implicit review default. Invalid values, including other
@@ -634,15 +645,16 @@ This option requires a backend that acknowledges explicit `review` on
 successful classify responses. Deploy backend support before relying on
 standard or deep selection from this SDK. Deep review on an unsupported
 runtime, an inactive Cascade, or a surface without a configured judge returns
-HTTP 400 before inference. Standard review is valid without a judge. `review`
-is independent of `mode`.
+HTTP 400 before inference. Standard review is valid without a judge. A
+deployment older than contract 2.2.0 refuses decision review with HTTP 400,
+which raises `SilmarilApiError`. `review` is independent of `mode`.
 
 The wire field is omitted only when the client and the call both have no
 explicit selection, and that omission keeps the legacy request and response
 shape. An explicit client `review` is inherited by `classify()`,
 `classify_batch()`, and existing LangChain and Deep Agents adapters, including
-when a call passes `review=None`. A per-call `"standard"` or `"deep"` overrides
-that default for one request without mutating the client. Successful explicit
+when a call passes `review=None`. A per-call level overrides that default for
+one request without mutating the client. Successful explicit
 selection returns the same exact string on the response (`BlockResult.review`
 for a single result, and the batch envelope copied onto each `BlockResult`).
 That field reports the applied setting, not whether the judge ran.
@@ -653,6 +665,17 @@ callbacks or blocking exceptions. It does not retry a successful response
 with a missing or mismatched acknowledgement. Transient transport and
 retryable HTTP failures can still be retried before that response arrives.
 Do not infer support from echoed metadata.
+
+Version 1 of the classify API refuses decision review, so a call with
+`"decision"` review is only sent to `/v2/classify`, even after the client
+remembered a fallback. When `/v2/classify` answers it with HTTP 403, 404, or
+405, the deployment does not offer decision review and the SDK raises
+`ReviewCompatibilityError` with `requested="decision"` and
+`acknowledged=None`. The error carries that response as its cause, and the
+next call tries `/v2/classify` again. A call that also sends custom outcomes
+keeps the custom outcomes rules first, so a missing route raises
+`OutcomesCompatibilityError` and any other 403 raises
+`ReviewCompatibilityError`.
 
 Application code:
 
@@ -674,6 +697,12 @@ try:
     fw.classify(text, review="deep")
 except ReviewCompatibilityError:
     raise RuntimeError("classify backend did not acknowledge deep review")
+
+# Have the decision model answer for one call.
+try:
+    fw.classify(text, review="decision")
+except ReviewCompatibilityError:
+    raise RuntimeError("classify backend does not offer decision review")
 ```
 
 ## Hook Labels
@@ -745,10 +774,10 @@ event for that conversation.
 
 ## Errors
 
-- `SilmarilApiError`: raised when the firewall API responds with status 300 or higher, including redirects (`allow_redirects=False` / `follow_redirects=False`). Status 408, 429, 500, 502, 503, and 504 are retried first and raise this error once retries are exhausted. Status 403, 404, and 405 from `/v2/classify` raise it only when `/classify` also fails, with the `/classify` status and body; a call with custom outcomes is not sent to `/classify`, and a 403 that is not API Gateway's missing-route answer raises it with the `/v2/classify` status and body. Carries `status`, `status_text`, and a 64 KiB-capped `body`. The default exception message omits the body.
+- `SilmarilApiError`: raised when the firewall API responds with status 300 or higher, including redirects (`allow_redirects=False` / `follow_redirects=False`). Status 408, 429, 500, 502, 503, and 504 are retried first and raise this error once retries are exhausted. Status 403, 404, and 405 from `/v2/classify` raise it only when `/classify` also fails, with the `/classify` status and body; a call with custom outcomes or `"decision"` review is not sent to `/classify`. A call with custom outcomes and without `"decision"` review raises it with the `/v2/classify` status and body for a 403 that is not API Gateway's missing-route answer. Carries `status`, `status_text`, and a 64 KiB-capped `body`. The default exception message omits the body.
 - `FirewallBlockedException`: raised by `classify()` and by LangChain handlers when a `"block"` action has effective Block mode. Carries `prompt_text`, `hook`, `tool_name`, and `result`, the `BlockResult` with the decision and its evidence. LangChain handlers set `run_id`, and direct client calls leave it `None`.
 - `BatchFirewallBlockedException`: raised by `classify_batch()` when one or more items are blocked under effective Block mode. Carries `blocked` (index, text, hook, tool name, and result for each blocked item) and `results` (the full batch).
-- `ReviewCompatibilityError`: raised when an explicit `"standard"` or `"deep"` selection is missing from or does not exactly equal the top-level `review` acknowledgement. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
+- `ReviewCompatibilityError`: raised when an explicit `"standard"`, `"deep"`, or `"decision"` selection is missing from or does not exactly equal the top-level `review` acknowledgement, and when `/v2/classify` answers a `"decision"` call with HTTP 403, 404, or 405. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
 - `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them or refused them. Fail-open adapters propagate it.
 - `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when it calls `ctx.respond(None)`; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; when a handler answers a protected tool's tool call with a `Command`; when a synchronous handler under an async client returns a value after calling `call_next()`; and when every outcome thread is busy, so a queued check's handlers cannot start.

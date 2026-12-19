@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+
+- Accept the `decision` review level (Classify contract 2.2.0) on the client
+  and per call. The decision model answers for every item and no judge runs,
+  so `confidence` and `severity` are `None` in its results.
+- A call with `decision` review is never sent to version 1 of the classify
+  API, even after a remembered fallback. When version 2 answers it with HTTP
+  403, 404, or 405, the SDK raises `ReviewCompatibilityError` with
+  `requested="decision"` and `acknowledged=None`. A call that also sends
+  custom outcomes keeps the custom outcomes rules first.
+
 ## 1.1.1
 
 - Use the published SDK 1.1.0 pin in the README so the outcomes constructor examples work.

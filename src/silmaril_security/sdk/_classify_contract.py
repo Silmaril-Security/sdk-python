@@ -1,6 +1,6 @@
 # Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-"""Client rule of classify contract 2.1.0."""
+"""Client rule of classify contract 2.2.0."""
 
 from __future__ import annotations
 
@@ -9,6 +9,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
+
+from silmaril_security.sdk.exceptions import (
+    OutcomesCompatibilityError,
+    ReviewCompatibilityError,
+    SilmarilApiError,
+)
 
 FALLBACK_STATUS_CODES = frozenset({403, 404, 405})
 _V2_PATH = "/v2/classify"
@@ -31,6 +37,23 @@ def is_missing_route(status: int, body: str) -> bool:
     except ValueError:
         return False
     return isinstance(answer, Mapping) and answer.get("message") == "Missing Authentication Token"
+
+
+def pins_version_2(payload: Mapping[str, Any]) -> bool:
+    """Return whether a request is never sent to /classify, whatever fallback is remembered."""
+    return "outcomes" in payload or payload.get("review") == "decision"
+
+
+def raise_unless_fallback(payload: Mapping[str, Any], error: SilmarilApiError) -> None:
+    """Raise what a failed /v2/classify call means unless the request may fall back to /classify."""
+    if "outcomes" in payload and is_missing_route(error.status, error.body):
+        raise OutcomesCompatibilityError(
+            f"version 2 of the classify API answered HTTP {error.status}"
+        ) from error
+    if payload.get("review") == "decision" and is_fallback_status(error.status):
+        raise ReviewCompatibilityError(requested="decision", acknowledged=None) from error
+    if pins_version_2(payload) or not is_fallback_status(error.status):
+        raise error
 
 
 @dataclass
