@@ -213,6 +213,20 @@ def test_failed_operation_withdraws_a_verdict_that_was_not_sent(monkeypatch):
     assert [text for text, _ in held.calls] == ["earlier event", "later event"]
 
 
+def test_foreground_does_not_use_background_conversation_capacity():
+    fw = Firewall(api_key="sk", api_url=URL, max_concurrent=2, max_queued=1)
+    hold = threading.Event()
+    calls = []
+    fw._pending.submit(lambda: hold.wait(WAIT_SECONDS), "same")
+    try:
+        fw._pending.submit(lambda: calls.append("first"), "same", background=True)
+        fw._pending.submit(lambda: calls.append("second"), "same", background=True)
+    finally:
+        hold.set()
+    fw.flush()
+    assert calls == ["first"]
+
+
 def test_background_classifications_retry_once():
     fw = Firewall(api_key="sk", api_url=URL)
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.2
+
+- Keep foreground work out of the per-conversation background queue limit.
+- Use absolute repository links in the package description.
+
 ## 1.1.1
 
 - Use the published SDK 1.1.0 pin in the README so the outcomes constructor examples work.

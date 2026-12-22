@@ -14,7 +14,7 @@ Python SDK is published to PyPI as `silmaril-security-sdk` and is imported from
 
 This repository is public and source-available for Silmaril customers and
 integrators. It is not permissive open source; use, redistribution, and
-competitive-use restrictions are defined in [LICENSE](LICENSE).
+competitive-use restrictions are defined in [LICENSE](https://github.com/Silmaril-Security/sdk-python/blob/main/LICENSE).
 
 This SDK provides the low-level Python interface for that workflow:
 
@@ -1266,7 +1266,7 @@ The release workflow uses Python 3.12 and the qualified current framework tuple
 above. It runs `pip check`, `ruff check src tests`, then
 `python -m pytest -q -m "not integration"`, followed by `python -m build` and
 `python -m twine check dist/*`. Local setup and the live-endpoint rule are in
-[CONTRIBUTING.md](CONTRIBUTING.md).
+[CONTRIBUTING.md](https://github.com/Silmaril-Security/sdk-python/blob/main/CONTRIBUTING.md).
 
 ## Publishing
 
@@ -1280,7 +1280,7 @@ tag so a PyPI authentication failure does not leave another stale release tag.
 ## License
 
 This SDK is source-available under the Silmaril SDK Source-Available License.
-It is not permissive open source. See [LICENSE](LICENSE).
+It is not permissive open source. See [LICENSE](https://github.com/Silmaril-Security/sdk-python/blob/main/LICENSE).
 
 ## Governance resource requests
 

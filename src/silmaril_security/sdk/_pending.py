@@ -154,17 +154,21 @@ class _Depths:
         self._depths: dict[str, int] = {}
 
     def enter(self, conversation: str | None, background: bool) -> bool:
+        if not background:
+            return True
         depth = self._depths.get(conversation, 0) if conversation is not None else 0
-        if background and (depth >= self._max_queued or self._background >= self._max_background):
+        if depth >= self._max_queued or self._background >= self._max_background:
             LOG.warning("dropped background classification: queue is full")
             return False
         if conversation is not None:
             self._depths[conversation] = depth + 1
-        self._background += background
+        self._background += 1
         return True
 
     def leave(self, conversation: str | None, background: bool) -> None:
-        self._background -= background
+        if not background:
+            return
+        self._background -= 1
         if conversation is None:
             return
         depth = self._depths[conversation] - 1
