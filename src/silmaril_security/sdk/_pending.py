@@ -271,6 +271,9 @@ class PendingVerdicts:
 
         def start(done: Future[_Verdict]) -> None:
             if decided.cancelled():
+                # cancel() ran the done callbacks, but wait() still needs the
+                # executor notification, even when we skip dispatch entirely.
+                decided.set_running_or_notify_cancel()
                 return
             try:
                 if not done.cancelled() and done.exception() is None and handled(done.result()):
