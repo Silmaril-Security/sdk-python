@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import Future
 
 import pytest
 from held import WAIT_SECONDS, AsyncHeldClassification, HeldClassification, verdict
@@ -14,6 +15,7 @@ from silmaril_security.sdk import (
     Firewall,
     FirewallBlockedException,
     HookLabel,
+    _pending,
 )
 from silmaril_security.sdk import firewall as firewall_module
 from silmaril_security.sdk._pending import RETRY_LIMIT
@@ -83,6 +85,33 @@ def test_protect_in_shadow_returns_before_the_verdict(monkeypatch):
     held.release.set()
     fw.flush()
     assert [event.blocked for event in events] == [True]
+
+
+def test_sync_drain_finishes_when_a_deferred_decision_is_abandoned(monkeypatch):
+    queue = _pending.PendingVerdicts(1, 1)
+    classified = Future()
+    handled = []
+    decision = queue.then(classified, handled.append, lambda _: False)
+    deferred = _pending.Deferred()
+    deferred.add("run", decision)
+    waiting = threading.Event()
+    wait = _pending.wait
+
+    def observe_wait(futures, timeout=None):
+        if decision in futures:
+            waiting.set()
+        return wait(futures, timeout=timeout)
+
+    monkeypatch.setattr(_pending, "wait", observe_wait)
+    drain = threading.Thread(target=queue.drain, daemon=True)
+    drain.start()
+    assert waiting.wait(WAIT_SECONDS)
+    deferred.abandon("run")
+    classified.set_result("complete")
+    drain.join(WAIT_SECONDS)
+    assert not drain.is_alive()
+    assert decision.cancelled()
+    assert not handled
 
 
 def test_sync_flush_rejects_its_own_queued_callback(monkeypatch):

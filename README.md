@@ -865,7 +865,9 @@ sent is withdrawn and the async operation is cancelled and awaited. A
 withdrawn check keeps its place in line, so later checks for that conversation
 still wait for earlier ones. `fw.flush()` waits for every check queued on the
 client to finish, foreground or background, for example before a serverless
-handler returns. `protect()` and the parallel or background checks of
+handler returns. If a parallel adapter cancels a deferred decision before
+dispatch, a waiting synchronous `flush()` can finish once the underlying
+checks settle. `protect()` and the parallel or background checks of
 framework handlers are queued. Direct `classify()` calls are not, and
 `flush()` does not wait for the operation that `protect()` runs;
 `AsyncFirewall.aclose()` does the same before it closes, and still closes the
