@@ -25,6 +25,7 @@ from silmaril_security.sdk._pending import (
     DEFAULT_MAX_CONCURRENT,
     DEFAULT_MAX_QUEUED,
     QUEUED,
+    RETRY_LIMIT,
     AsyncPendingVerdicts,
     conversation_id,
     decide_beside,
@@ -808,9 +809,12 @@ class AsyncFirewall(OutcomeLayers):
         release_slot()
         if self.on_classify is None:
             return
+        token = RETRY_LIMIT.set(None)
         try:
             callback_result = self.on_classify(event)
             if inspect.isawaitable(callback_result):
                 await callback_result
         except Exception:
             LOG.warning("on_classify callback raised", exc_info=True)
+        finally:
+            RETRY_LIMIT.reset(token)

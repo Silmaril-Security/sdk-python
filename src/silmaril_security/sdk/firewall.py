@@ -1057,10 +1057,13 @@ class Firewall(OutcomeLayers):
     def _fire_on_classify(self, event: ClassifyEvent) -> None:
         if self.on_classify is None:
             return
+        token = RETRY_LIMIT.set(None)
         try:
             self.on_classify(event)
         except Exception:
             LOG.warning("on_classify callback raised", exc_info=True)
+        finally:
+            RETRY_LIMIT.reset(token)
 
 
 SilmarilFirewall = Firewall

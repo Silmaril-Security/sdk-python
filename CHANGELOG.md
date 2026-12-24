@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.4
+
+- Keep the retry limit for background checks local to classification so calls from sync and async observers use their own retry budgets.
+
 ## 1.1.3
 
 - Let a waiting synchronous `flush()` finish when a parallel adapter cancels a deferred decision before dispatch.
