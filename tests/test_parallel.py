@@ -256,6 +256,34 @@ def test_foreground_does_not_use_background_conversation_capacity():
     assert calls == ["first"]
 
 
+def test_background_observer_uses_its_own_retry_budget(monkeypatch):
+    held = HeldClassification()
+    held.release.set()
+    budgets = []
+    fw = _firewall(
+        monkeypatch, held, mode="shadow", on_classify=lambda _: budgets.append(_retry_budget(5))
+    )
+    fw.protect(lambda: "answer", text="prompt")
+    fw.flush()
+    assert budgets == [5]
+
+
+@pytest.mark.asyncio
+async def test_async_background_observer_uses_its_own_retry_budget(monkeypatch):
+    held = AsyncHeldClassification()
+    held.release.set()
+    budgets = []
+
+    async def observe(_event):
+        await asyncio.sleep(0)
+        budgets.append(_retry_budget(5))
+
+    fw = _async_firewall(monkeypatch, held, mode="shadow", on_classify=observe)
+    await fw.protect(lambda: asyncio.sleep(0), text="prompt")
+    await fw.aclose()
+    assert budgets == [5]
+
+
 def test_background_classifications_retry_once():
     fw = Firewall(api_key="sk", api_url=URL)
 

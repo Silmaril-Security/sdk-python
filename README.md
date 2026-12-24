@@ -42,7 +42,7 @@ pip install silmaril-security-sdk
 For reproducible installs, pin a tagged release:
 
 ```sh
-pip install silmaril-security-sdk==1.1.0
+pip install silmaril-security-sdk==1.1.3
 ```
 
 Use a GitHub branch install only when you intentionally want the current branch
@@ -246,6 +246,7 @@ Firewall(
     mode: Literal["shadow", "warn", "block"] | None = None,
     shadow_mode: bool | None = None,               # deprecated legacy mapping
     review: Literal["standard", "deep"] | None = None,  # omit to inherit AppConfig
+    outcomes: Outcomes | None = None,
     on_classify: Callable[[ClassifyEvent], None] | None = None,
     session: requests.Session | None = None,       # optional custom requests session
     max_retries: int = 5,
@@ -261,6 +262,7 @@ AsyncFirewall(
     mode: Literal["shadow", "warn", "block"] | None = None,
     shadow_mode: bool | None = None,
     review: Literal["standard", "deep"] | None = None,
+    outcomes: Outcomes | None = None,
     on_classify: Callable[[ClassifyEvent], Awaitable[None] | None] | None = None,
     http_client: httpx.AsyncClient | None = None,  # caller-owned when provided
     max_retries: int = 5,
