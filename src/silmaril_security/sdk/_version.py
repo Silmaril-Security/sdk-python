@@ -2,4 +2,4 @@
 
 """Package version shared by runtime metadata and packaging exports."""
 
-VERSION = "1.1.4"
+VERSION = "1.1.5"

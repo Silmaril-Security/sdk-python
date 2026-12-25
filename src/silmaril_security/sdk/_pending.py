@@ -26,7 +26,7 @@ BACKGROUND_RETRIES = 1
 MAX_DEFERRED_SCOPES = 4096
 _CLOSED_LOOP_RECHECK_SECONDS = 0.1
 RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default=None)
-QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
+QUEUED: ContextVar[AsyncPendingVerdicts | None] = ContextVar("silmaril_queued", default=None)
 SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
 _ASYNC_LINKS: ContextVar[tuple[asyncio.Task[Any], ...]] = ContextVar("silmaril_async_links", default=())
 _DECISIONS: ContextVar[tuple[Future[Any], ...]] = ContextVar("silmaril_decisions", default=())
@@ -60,6 +60,9 @@ def release_slot() -> None:
     callback that flushes or closes cannot hold the slot that independent
     queued work needs to finish.
     """
+    # The send has finished. Client and framework observers (and tasks
+    # they create) are independent of the admission granted to that send.
+    QUEUED.set(None)
     release = SLOT.get()
     if release is not None:
         release()
@@ -211,6 +214,9 @@ class PendingVerdicts:
 
         Cancelling the returned future before it is sent withdraws the request.
         """
+        # A worker cannot safely join a second classification on the same pool.
+        if not background and getattr(self._worker, "classifying", False):
+            raise RuntimeError("cannot wait for a classification inside a queued classification callback")
         pending: Future[_Verdict | None] = Future()
         link: Future[None] = Future()
         context = copy_context()
@@ -340,6 +346,7 @@ class PendingVerdicts:
         background: bool,
     ) -> None:
         self._worker.active = True
+        self._worker.classifying = True
         try:
             if pending.set_running_or_notify_cancel():
                 try:
@@ -349,6 +356,7 @@ class PendingVerdicts:
                 else:
                     pending.set_result(outcome)
         finally:
+            self._worker.classifying = False
             self._worker.active = False
             with self._lock:
                 self._outstanding.discard(link)
@@ -418,6 +426,11 @@ class AsyncPendingVerdicts:
         """
         if self.closing:
             raise RuntimeError("AsyncFirewall is closing")
+        # An observer and its child tasks still hold the conversation link.
+        if not background and conversation is not None and self._skippable(
+            self._tails.get(conversation), set(self._active_links())
+        ):
+            raise RuntimeError("cannot wait for the same conversation inside a queued classification callback")
         loop = asyncio.get_running_loop()
         if self._slots is None:
             self._slots = asyncio.Semaphore(self._max_concurrent)
@@ -447,7 +460,7 @@ class AsyncPendingVerdicts:
     ) -> None:
         if background:
             RETRY_LIMIT.set(BACKGROUND_RETRIES)
-        QUEUED.set(True)
+        QUEUED.set(self)
         if previous is not None:
             await asyncio.wait({previous})
         slots = self._slots

@@ -817,3 +817,59 @@ async def test_async_protect_withdraws_check_when_operation_factory_raises(monke
     finally:
         held.release.set()
         await fw.aclose()
+
+
+def test_queued_observer_cannot_join_its_own_worker(monkeypatch):
+    held = HeldClassification()
+    held.release.set()
+    seen = []
+
+    def observe(_event):
+        with pytest.raises(RuntimeError, match="queued classification callback"):
+            fw.protect(lambda: "nested", text="follow-up")
+        seen.append(True)
+
+    fw = _firewall(monkeypatch, held, max_concurrent=1, on_classify=observe)
+    assert fw.protect(lambda: "answer", text="prompt") == "answer"
+    assert seen == [True]
+
+
+@pytest.mark.asyncio
+async def test_queued_observer_cannot_join_its_own_conversation(monkeypatch):
+    held = AsyncHeldClassification()
+    held.release.set()
+    metadata = {"conversationId": "same"}
+    seen = []
+
+    async def observe(_event):
+        with pytest.raises(RuntimeError, match="same conversation"):
+            await fw.protect(lambda: asyncio.sleep(0), text="follow-up", metadata=metadata)
+        seen.append(True)
+
+    fw = _async_firewall(monkeypatch, held, on_classify=observe)
+    await asyncio.wait_for(fw.protect(lambda: asyncio.sleep(0), text="prompt", metadata=metadata), WAIT_SECONDS)
+    assert seen == [True]
+    await fw.aclose()
+
+
+@pytest.mark.asyncio
+async def test_observer_child_does_not_inherit_admission_during_close(monkeypatch):
+    held = AsyncHeldClassification()
+    seen = []
+
+    async def observe(_event):
+        async def check():
+            with pytest.raises(RuntimeError, match="closing"):
+                fw._check_client_lifecycle()
+            seen.append(True)
+
+        await asyncio.create_task(check())
+
+    fw = _async_firewall(monkeypatch, held, mode="shadow", on_classify=observe)
+    await fw.protect(lambda: asyncio.sleep(0), text="background")
+    await asyncio.wait_for(held.started.wait(), WAIT_SECONDS)
+    closing = asyncio.create_task(fw.aclose())
+    await asyncio.sleep(0)
+    held.release.set()
+    await asyncio.wait_for(closing, WAIT_SECONDS)
+    assert seen == [True]

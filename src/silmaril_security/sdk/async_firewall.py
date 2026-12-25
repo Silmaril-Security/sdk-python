@@ -766,7 +766,7 @@ class AsyncFirewall(OutcomeLayers):
     def _check_client_lifecycle(self) -> None:
         if self._closed:
             raise RuntimeError("AsyncFirewall is closed")
-        if self._closing and not QUEUED.get():
+        if self._closing and QUEUED.get() is not self._pending:
             raise RuntimeError("AsyncFirewall is closing")
         loop = asyncio.get_running_loop()
         if self._loop is None:
