@@ -60,6 +60,9 @@ def release_slot() -> None:
     callback that flushes or closes cannot hold the slot that independent
     queued work needs to finish.
     """
+    # The send has finished. Client and framework observers (and tasks
+    # they create) are independent of the admission granted to that send.
+    QUEUED.set(None)
     release = SLOT.get()
     if release is not None:
         release()
@@ -212,7 +215,7 @@ class PendingVerdicts:
         Cancelling the returned future before it is sent withdraws the request.
         """
         # A worker cannot safely join a second classification on the same pool.
-        if not background and getattr(self._worker, "active", False):
+        if not background and getattr(self._worker, "classifying", False):
             raise RuntimeError("cannot wait for a classification inside a queued classification callback")
         pending: Future[_Verdict | None] = Future()
         link: Future[None] = Future()
@@ -343,6 +346,7 @@ class PendingVerdicts:
         background: bool,
     ) -> None:
         self._worker.active = True
+        self._worker.classifying = True
         try:
             if pending.set_running_or_notify_cancel():
                 try:
@@ -352,6 +356,7 @@ class PendingVerdicts:
                 else:
                     pending.set_result(outcome)
         finally:
+            self._worker.classifying = False
             self._worker.active = False
             with self._lock:
                 self._outstanding.discard(link)

@@ -809,7 +809,6 @@ class AsyncFirewall(OutcomeLayers):
         release_slot()
         if self.on_classify is None:
             return
-        admission = QUEUED.set(None)
         token = RETRY_LIMIT.set(None)
         try:
             callback_result = self.on_classify(event)
@@ -819,4 +818,3 @@ class AsyncFirewall(OutcomeLayers):
             LOG.warning("on_classify callback raised", exc_info=True)
         finally:
             RETRY_LIMIT.reset(token)
-            QUEUED.reset(admission)
