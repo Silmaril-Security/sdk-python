@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.5
+
+- Reject nested foreground waits on the synchronous classification pool or the active asynchronous conversation. Keep shutdown admission local to the queued client and clear it around user callbacks.
+
 ## 1.1.4
 
 - Keep the retry limit for background checks local to classification so calls from sync and async observers use their own retry budgets.

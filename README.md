@@ -880,6 +880,12 @@ classification started by the synchronous `protect()`. Call synchronous
 `flush()` outside that callback. Calling it from a callback on the same queue
 raises `RuntimeError`.
 
+A queued observer cannot wait for another synchronous classification on the
+same client or an asynchronous one in the same conversation. These nested
+foreground submissions raise `RuntimeError`. Schedule the follow-up after
+the callback returns. New direct calls from an observer follow the same
+shutdown rules as other direct calls.
+
 ## Migration Notes
 
 Version `1.0.0` moves the SDK to `POST /v2/classify` and replaces the score

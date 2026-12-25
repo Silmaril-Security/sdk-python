@@ -766,7 +766,7 @@ class AsyncFirewall(OutcomeLayers):
     def _check_client_lifecycle(self) -> None:
         if self._closed:
             raise RuntimeError("AsyncFirewall is closed")
-        if self._closing and not QUEUED.get():
+        if self._closing and QUEUED.get() is not self._pending:
             raise RuntimeError("AsyncFirewall is closing")
         loop = asyncio.get_running_loop()
         if self._loop is None:
@@ -809,6 +809,7 @@ class AsyncFirewall(OutcomeLayers):
         release_slot()
         if self.on_classify is None:
             return
+        admission = QUEUED.set(None)
         token = RETRY_LIMIT.set(None)
         try:
             callback_result = self.on_classify(event)
@@ -818,3 +819,4 @@ class AsyncFirewall(OutcomeLayers):
             LOG.warning("on_classify callback raised", exc_info=True)
         finally:
             RETRY_LIMIT.reset(token)
+            QUEUED.reset(admission)
