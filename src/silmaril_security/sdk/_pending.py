@@ -36,6 +36,16 @@ _Verdict = TypeVar("_Verdict")
 _Result = TypeVar("_Result")
 
 
+@contextmanager
+def observer_retries() -> Iterator[None]:
+    """Nested calls from an observer use their own client's retry budget."""
+    token = RETRY_LIMIT.set(None)
+    try:
+        yield
+    finally:
+        RETRY_LIMIT.reset(token)
+
+
 def conversation_id(metadata: Any) -> str | None:
     value = metadata.get("conversationId") if isinstance(metadata, Mapping) else None
     return value if isinstance(value, str) and value else None

@@ -16,7 +16,7 @@ from typing import Any, Literal, NamedTuple, cast
 from uuid import uuid4
 from weakref import WeakValueDictionary, ref
 
-from silmaril_security.sdk._pending import _retrieve, conversation_id, race
+from silmaril_security.sdk._pending import _retrieve, conversation_id, observer_retries, race
 from silmaril_security.sdk._rules import (
     CONTINUED,
     Rules,
@@ -243,7 +243,8 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
             self.firewall._fire_on_classify(event)
         if self.on_classify is not None:
             try:
-                self.on_classify(event)
+                with observer_retries():
+                    self.on_classify(event)
             except Exception:
                 logging.getLogger(__name__).warning("on_classify callback raised", exc_info=True)
 

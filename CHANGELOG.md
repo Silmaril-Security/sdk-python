@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.6
+
+- Respect retry budgets in framework callbacks and check event loop ownership when flushing an asynchronous client.
+
 ## 1.1.5
 
 - Reject nested foreground waits on the synchronous classification pool or the active asynchronous conversation. Keep shutdown admission local to the queued client and clear it around user callbacks.
