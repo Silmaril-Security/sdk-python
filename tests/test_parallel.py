@@ -873,3 +873,13 @@ async def test_observer_child_does_not_inherit_admission_during_close(monkeypatc
     held.release.set()
     await asyncio.wait_for(closing, WAIT_SECONDS)
     assert seen == [True]
+
+
+@pytest.mark.asyncio
+async def test_idle_flush_binds_and_checks_its_event_loop():
+    fw = AsyncFirewall(api_key="sk", api_url=URL)
+    await fw.flush()
+    with pytest.raises(RuntimeError, match="different event loop"):
+        await asyncio.to_thread(lambda: asyncio.run(fw.flush()))
+    await fw.flush()
+    await fw.aclose()

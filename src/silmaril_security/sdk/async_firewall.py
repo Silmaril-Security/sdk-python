@@ -214,11 +214,7 @@ class AsyncFirewall(OutcomeLayers):
         """
         if self._closed:
             return
-        loop = asyncio.get_running_loop()
-        if self._loop is None:
-            self._loop = loop
-        elif loop is not self._loop:
-            raise RuntimeError("AsyncFirewall cannot be used from a different event loop")
+        self._check_loop()
         if any(scope.active for scope in self._request_scopes.get()):
             raise RuntimeError(
                 "AsyncFirewall.aclose() cannot be called from inside an active "
@@ -535,6 +531,7 @@ class AsyncFirewall(OutcomeLayers):
         Raises `OutcomesCompatibilityError` when a background check's custom
         outcomes were not evaluated while this flush waited.
         """
+        self._check_loop()
         with self._pending.unevaluated.flushing():
             await self._pending.drain(asyncio.current_task())
 
@@ -763,16 +760,19 @@ class AsyncFirewall(OutcomeLayers):
         if self._active_requests == 0:
             self._idle.set()
 
-    def _check_client_lifecycle(self) -> None:
-        if self._closed:
-            raise RuntimeError("AsyncFirewall is closed")
-        if self._closing and QUEUED.get() is not self._pending:
-            raise RuntimeError("AsyncFirewall is closing")
+    def _check_loop(self) -> None:
         loop = asyncio.get_running_loop()
         if self._loop is None:
             self._loop = loop
         elif loop is not self._loop:
             raise RuntimeError("AsyncFirewall cannot be used from a different event loop")
+
+    def _check_client_lifecycle(self) -> None:
+        if self._closed:
+            raise RuntimeError("AsyncFirewall is closed")
+        if self._closing and QUEUED.get() is not self._pending:
+            raise RuntimeError("AsyncFirewall is closing")
+        self._check_loop()
         if self._client is not None and getattr(self._client, "is_closed", False):
             raise RuntimeError("AsyncFirewall HTTP client is closed")
 

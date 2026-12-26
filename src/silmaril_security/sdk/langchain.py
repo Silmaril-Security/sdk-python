@@ -27,6 +27,7 @@ from silmaril_security.sdk._pending import (
     Deferred,
     _retrieve,
     conversation_id,
+    observer_retries,
     release_slot,
 )
 from silmaril_security.sdk._rules import (
@@ -241,7 +242,8 @@ class SilmarilFirewallHandler(BaseCallbackHandler):
         if self.on_classify is None:
             return
         try:
-            self.on_classify(event)
+            with observer_retries():
+                self.on_classify(event)
         except Exception:
             self.logger.warning("on_classify callback raised", exc_info=True)
 
@@ -613,9 +615,10 @@ class AsyncSilmarilFirewallHandler(AsyncCallbackHandler):
         if self.on_classify is None:
             return
         try:
-            result = self.on_classify(event)
-            if inspect.isawaitable(result):
-                await result
+            with observer_retries():
+                result = self.on_classify(event)
+                if inspect.isawaitable(result):
+                    await result
         except Exception:
             self.logger.warning("on_classify callback raised", exc_info=True)
 

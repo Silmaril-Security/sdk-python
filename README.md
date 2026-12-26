@@ -42,7 +42,7 @@ pip install silmaril-security-sdk
 For reproducible installs, pin a tagged release:
 
 ```sh
-pip install silmaril-security-sdk==1.1.3
+pip install silmaril-security-sdk==1.1.5
 ```
 
 Use a GitHub branch install only when you intentionally want the current branch
