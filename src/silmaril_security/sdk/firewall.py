@@ -24,8 +24,9 @@ from silmaril_security.sdk._classify_contract import (
     ClassifyRoute,
     adapt_v1_response,
     is_fallback_status,
-    is_missing_route,
     is_v2_response,
+    pins_version_2,
+    raise_unless_fallback,
     v1_items,
 )
 from silmaril_security.sdk._pending import (
@@ -124,9 +125,9 @@ def _effective_mode(
 
 
 def _validate_review(value: Any) -> ReviewLevel:
-    if value in ("standard", "deep"):
+    if value in ("standard", "deep", "decision"):
         return value
-    raise ValueError("Firewall: review must be standard or deep")
+    raise ValueError("Firewall: review must be standard, deep, or decision")
 
 
 def _effective_review(
@@ -952,25 +953,19 @@ class Firewall(OutcomeLayers):
         mode: FirewallMode | None,
         review: ReviewLevel | None,
     ) -> list[BlockResult]:
-        outcomes_sent = "outcomes" in payload
         decode = partial(
             _block_results,
             expected_length=expected_length,
             mode=mode,
             review=review,
-            outcomes_sent=outcomes_sent,
+            outcomes_sent="outcomes" in payload,
         )
         body = json.dumps(payload)
-        if outcomes_sent or not self._route.legacy:
+        if pins_version_2(payload) or not self._route.legacy:
             try:
                 return decode(self._post_json(self._route.v2_url, body))
             except SilmarilApiError as error:
-                if outcomes_sent and is_missing_route(error.status, error.body):
-                    raise OutcomesCompatibilityError(
-                        f"version 2 of the classify API answered HTTP {error.status}"
-                    ) from error
-                if outcomes_sent or not is_fallback_status(error.status):
-                    raise
+                raise_unless_fallback(payload, error)
         results = decode(self._post_json(self._route.v1_url, body))
         self._route.legacy = True
         return results

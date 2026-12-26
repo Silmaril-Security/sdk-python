@@ -9,7 +9,15 @@ from uuid import uuid4
 
 import pytest
 import requests
-from wire import TEST_API_URL, FakeResponse, RecordingAdapter, decision, model_block, results
+from wire import (
+    TEST_API_URL,
+    FakeResponse,
+    RecordingAdapter,
+    connect,
+    decision,
+    model_block,
+    results,
+)
 
 from silmaril_security.sdk import (
     AsyncFirewall,
@@ -30,6 +38,8 @@ INVALID_REVIEWS = (
     "standard ",
     "STANDARD",
     "Deep",
+    "Decision",
+    "decision ",
     "lite",
     True,
     1,
@@ -49,7 +59,7 @@ def test_review_types_are_exported():
     assert ReviewCompatibilityError is DirectReviewCompatibilityError
 
 
-@pytest.mark.parametrize("review", ["standard", "deep"])
+@pytest.mark.parametrize("review", ["standard", "deep", "decision"])
 def test_sync_explicit_review_is_serialized_and_acknowledged(monkeypatch, review: ReviewLevel):
     fw = Firewall(api_key="sk", api_url=TEST_API_URL)
     calls: list[dict[str, Any]] = []
@@ -66,6 +76,52 @@ def test_sync_explicit_review_is_serialized_and_acknowledged(monkeypatch, review
     assert payload["review"] == review
     assert result.review == review
     assert fw.review is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sync", "async"])
+async def test_decision_review_is_a_client_default_and_a_per_call_option(kind):
+    runtime = connect(
+        kind,
+        [
+            (200, results(model_block(outcome="prompt_attack"), review="decision")),
+            (200, results(decision(), decision(), review="decision")),
+        ],
+        review="decision",
+        mode="warn",
+    )
+
+    blocked = await runtime.call("classify", "attack")
+    batch = await runtime.call("classify_batch", ["a", "b"])
+    per_call = connect(kind, [(200, results(decision(), review="decision"))], review="standard")
+    selected = await per_call.call("classify", "hello", review="decision")
+
+    assert (blocked.action, blocked.review, blocked.confidence, blocked.severity) == (
+        "block",
+        "decision",
+        None,
+        None,
+    )
+    assert [result.review for result in batch] == ["decision", "decision"]
+    assert selected.review == "decision"
+    assert runtime.client.review == "decision"
+    assert per_call.client.review == "standard"
+    assert [payload["review"] for payload in runtime.payloads + per_call.payloads] == [
+        "decision"
+    ] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("echoed", [None, "standard", "deep"])
+async def test_decision_review_needs_its_own_acknowledgement(kind, echoed):
+    body = results(decision()) if echoed is None else results(decision(), review=echoed)
+    runtime = connect(kind, [(200, body)])
+
+    with pytest.raises(ReviewCompatibilityError) as raised:
+        await runtime.call("classify", "hello", review="decision")
+
+    assert (raised.value.requested, raised.value.acknowledged) == ("decision", echoed)
 
 
 def test_sync_omitted_review_keeps_legacy_wire_and_result(monkeypatch):
@@ -248,7 +304,7 @@ def test_retries_preserve_review_option(monkeypatch):
 
 @pytest.mark.parametrize("value", INVALID_REVIEWS)
 def test_invalid_review_values_error_locally(value: Any):
-    with pytest.raises(ValueError, match="review must be standard or deep"):
+    with pytest.raises(ValueError, match="review must be standard, deep, or decision"):
         Firewall(api_key="sk", api_url=TEST_API_URL, review=value)  # type: ignore[arg-type]
 
     fw = Firewall(api_key="sk", api_url=TEST_API_URL)
@@ -257,9 +313,9 @@ def test_invalid_review_values_error_locally(value: Any):
         raise AssertionError("invalid review must not send HTTP")
 
     fw._session.post = fail_post  # type: ignore[method-assign]
-    with pytest.raises(ValueError, match="review must be standard or deep"):
+    with pytest.raises(ValueError, match="review must be standard, deep, or decision"):
         fw.classify("hello", review=value)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="review must be standard or deep"):
+    with pytest.raises(ValueError, match="review must be standard, deep, or decision"):
         fw.classify_batch(["hello"], review=value)  # type: ignore[arg-type]
 
 
@@ -268,7 +324,7 @@ def test_invalid_review_values_error_locally(value: Any):
 async def test_async_invalid_review_values_error_locally(value: Any):
     import httpx
 
-    with pytest.raises(ValueError, match="review must be standard or deep"):
+    with pytest.raises(ValueError, match="review must be standard, deep, or decision"):
         AsyncFirewall(api_key="sk", api_url=TEST_API_URL, review=value)  # type: ignore[arg-type]
 
     calls = 0
@@ -280,9 +336,9 @@ async def test_async_invalid_review_values_error_locally(value: Any):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         fw = AsyncFirewall(api_key="sk", api_url=TEST_API_URL, http_client=client)
-        with pytest.raises(ValueError, match="review must be standard or deep"):
+        with pytest.raises(ValueError, match="review must be standard, deep, or decision"):
             await fw.classify("hello", review=value)  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="review must be standard or deep"):
+        with pytest.raises(ValueError, match="review must be standard, deep, or decision"):
             await fw.classify_batch(["hello"], review=value)  # type: ignore[arg-type]
         await fw.aclose()
 

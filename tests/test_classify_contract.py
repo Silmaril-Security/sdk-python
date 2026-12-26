@@ -35,6 +35,7 @@ from silmaril_security.sdk import (
     GovernanceDecision,
     GovernanceResource,
     HookLabel,
+    OutcomesCompatibilityError,
     ReviewCompatibilityError,
     SilmarilApiError,
 )
@@ -42,6 +43,7 @@ from silmaril_security.sdk._classify_contract import (
     FALLBACK_STATUS_CODES,
     ClassifyRoute,
     adapt_v1_response,
+    pins_version_2,
 )
 from silmaril_security.sdk.firewall import _block_results
 
@@ -509,6 +511,133 @@ async def test_fallback_keeps_the_review_acknowledgement_requirement(kind):
 
     assert acknowledged == BlockResult(action="allow", review="deep")
     assert [payload["review"] for payload in runtime.payloads] == ["deep"] * 3
+
+
+@pytest.mark.parametrize(
+    ("payload", "pinned"),
+    [
+        ({"text": "hello"}, False),
+        ({"text": "hello", "review": "standard"}, False),
+        ({"text": "hello", "review": "deep"}, False),
+        ({"text": "hello", "review": "decision"}, True),
+        ({"text": "hello", "outcomes": {"scraping": "Bulk harvesting of pricing pages."}}, True),
+    ],
+)
+def test_only_decision_review_and_outcomes_pin_version_2(payload, pinned):
+    assert pins_version_2(payload) is pinned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("review", [None, "standard", "deep"])
+@pytest.mark.parametrize("status", [403, 404, 405])
+async def test_other_review_levels_still_fall_back(kind, review, status):
+    acknowledged = v1() if review is None else v1(review=review)
+    runtime = connect(kind, [(status, "no such route"), (200, acknowledged)])
+
+    result = await runtime.call("classify", "hello", review=review)
+
+    assert result == BlockResult(action="allow", review=review)
+    assert runtime.urls == [V2_URL, V1_URL]
+    assert runtime.client._route.legacy is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("method", ["classify", "classify_batch"])
+@pytest.mark.parametrize("status", [403, 404, 405])
+async def test_decision_review_a_deployment_does_not_offer_is_a_review_error_without_a_version_1_call(
+    kind, method, status
+):
+    argument = "hello" if method == "classify" else ["hello"]
+    runtime = connect(
+        kind, [(status, "no such route"), (200, results(decision(), review="decision"))]
+    )
+
+    with pytest.raises(ReviewCompatibilityError) as raised:
+        await runtime.call(method, argument, review="decision")
+    after = await runtime.call(method, argument, review="decision")
+
+    assert (raised.value.requested, raised.value.acknowledged) == ("decision", None)
+    assert isinstance(raised.value.__cause__, SilmarilApiError)
+    assert raised.value.__cause__.status == status
+    assert after in (
+        BlockResult(action="allow", review="decision"),
+        [BlockResult(action="allow", review="decision")],
+    )
+    assert runtime.urls == [V2_URL, V2_URL]
+    assert runtime.client._route.legacy is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("status", [403, 404, 405])
+async def test_decision_review_ignores_a_remembered_fallback(kind, status):
+    runtime = connect(
+        kind,
+        [
+            (404, "no such route"),
+            (200, v1()),
+            (status, "no such route"),
+            (200, results(decision(), review="decision")),
+            (200, v1()),
+        ],
+    )
+
+    await runtime.call("classify", "hello")
+    with pytest.raises(ReviewCompatibilityError) as raised:
+        await runtime.call("classify", "hello", review="decision")
+    served = await runtime.call("classify", "hello", review="decision")
+    remembered = await runtime.call("classify", "hello")
+
+    assert (raised.value.requested, raised.value.acknowledged) == ("decision", None)
+    assert served == BlockResult(action="allow", review="decision")
+    assert remembered == BlockResult(action="allow")
+    assert runtime.urls == [V2_URL, V1_URL, V2_URL, V2_URL, V1_URL]
+    assert runtime.client._route.legacy is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_deployment_before_decision_review_refuses_it_as_an_api_error(kind):
+    refusal = {"detail": "review must be exactly 'standard' or 'deep'"}
+    runtime = connect(kind, [(400, refusal)])
+
+    with pytest.raises(SilmarilApiError) as raised:
+        await runtime.call("classify", "hello", review="decision")
+
+    assert raised.value.status == 400
+    assert runtime.urls == [V2_URL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("status", "body", "error"),
+    [
+        (403, {"message": "Missing Authentication Token"}, OutcomesCompatibilityError),
+        (404, "no such route", OutcomesCompatibilityError),
+        (405, "no such route", OutcomesCompatibilityError),
+        (403, {"message": "Forbidden"}, ReviewCompatibilityError),
+    ],
+)
+async def test_outcomes_rules_come_first_for_decision_review_with_outcomes(
+    kind, legacy, status, body, error
+):
+    runtime = connect(
+        kind,
+        [(status, body)],
+        outcomes={"scraping": "Bulk harvesting of pricing pages."},
+    )
+    runtime.client._route.legacy = legacy
+
+    with pytest.raises(error) as raised:
+        await runtime.call("classify", "hello", review="decision")
+
+    assert raised.value.__cause__.status == status
+    assert runtime.urls == [V2_URL]
+    assert runtime.client._route.legacy is legacy
 
 
 @pytest.mark.asyncio
