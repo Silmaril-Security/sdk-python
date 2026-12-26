@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import Future
 
 import pytest
 from held import WAIT_SECONDS, AsyncHeldClassification, HeldClassification, verdict
@@ -14,6 +15,7 @@ from silmaril_security.sdk import (
     Firewall,
     FirewallBlockedException,
     HookLabel,
+    _pending,
 )
 from silmaril_security.sdk import firewall as firewall_module
 from silmaril_security.sdk._pending import RETRY_LIMIT
@@ -83,6 +85,33 @@ def test_protect_in_shadow_returns_before_the_verdict(monkeypatch):
     held.release.set()
     fw.flush()
     assert [event.blocked for event in events] == [True]
+
+
+def test_sync_drain_finishes_when_a_deferred_decision_is_abandoned(monkeypatch):
+    queue = _pending.PendingVerdicts(1, 1)
+    classified = Future()
+    handled = []
+    decision = queue.then(classified, handled.append, lambda _: False)
+    deferred = _pending.Deferred()
+    deferred.add("run", decision)
+    waiting = threading.Event()
+    wait = _pending.wait
+
+    def observe_wait(futures, timeout=None):
+        if decision in futures:
+            waiting.set()
+        return wait(futures, timeout=timeout)
+
+    monkeypatch.setattr(_pending, "wait", observe_wait)
+    drain = threading.Thread(target=queue.drain, daemon=True)
+    drain.start()
+    assert waiting.wait(WAIT_SECONDS)
+    deferred.abandon("run")
+    classified.set_result("complete")
+    drain.join(WAIT_SECONDS)
+    assert not drain.is_alive()
+    assert decision.cancelled()
+    assert not handled
 
 
 def test_sync_flush_rejects_its_own_queued_callback(monkeypatch):
@@ -211,6 +240,48 @@ def test_failed_operation_withdraws_a_verdict_that_was_not_sent(monkeypatch):
     held.release.set()
     fw.flush()
     assert [text for text, _ in held.calls] == ["earlier event", "later event"]
+
+
+def test_foreground_does_not_use_background_conversation_capacity():
+    fw = Firewall(api_key="sk", api_url=URL, max_concurrent=2, max_queued=1)
+    hold = threading.Event()
+    calls = []
+    fw._pending.submit(lambda: hold.wait(WAIT_SECONDS), "same")
+    try:
+        fw._pending.submit(lambda: calls.append("first"), "same", background=True)
+        fw._pending.submit(lambda: calls.append("second"), "same", background=True)
+    finally:
+        hold.set()
+    fw.flush()
+    assert calls == ["first"]
+
+
+def test_background_observer_uses_its_own_retry_budget(monkeypatch):
+    held = HeldClassification()
+    held.release.set()
+    budgets = []
+    fw = _firewall(
+        monkeypatch, held, mode="shadow", on_classify=lambda _: budgets.append(_retry_budget(5))
+    )
+    fw.protect(lambda: "answer", text="prompt")
+    fw.flush()
+    assert budgets == [5]
+
+
+@pytest.mark.asyncio
+async def test_async_background_observer_uses_its_own_retry_budget(monkeypatch):
+    held = AsyncHeldClassification()
+    held.release.set()
+    budgets = []
+
+    async def observe(_event):
+        await asyncio.sleep(0)
+        budgets.append(_retry_budget(5))
+
+    fw = _async_firewall(monkeypatch, held, mode="shadow", on_classify=observe)
+    await fw.protect(lambda: asyncio.sleep(0), text="prompt")
+    await fw.aclose()
+    assert budgets == [5]
 
 
 def test_background_classifications_retry_once():
@@ -746,3 +817,69 @@ async def test_async_protect_withdraws_check_when_operation_factory_raises(monke
     finally:
         held.release.set()
         await fw.aclose()
+
+
+def test_queued_observer_cannot_join_its_own_worker(monkeypatch):
+    held = HeldClassification()
+    held.release.set()
+    seen = []
+
+    def observe(_event):
+        with pytest.raises(RuntimeError, match="queued classification callback"):
+            fw.protect(lambda: "nested", text="follow-up")
+        seen.append(True)
+
+    fw = _firewall(monkeypatch, held, max_concurrent=1, on_classify=observe)
+    assert fw.protect(lambda: "answer", text="prompt") == "answer"
+    assert seen == [True]
+
+
+@pytest.mark.asyncio
+async def test_queued_observer_cannot_join_its_own_conversation(monkeypatch):
+    held = AsyncHeldClassification()
+    held.release.set()
+    metadata = {"conversationId": "same"}
+    seen = []
+
+    async def observe(_event):
+        with pytest.raises(RuntimeError, match="same conversation"):
+            await fw.protect(lambda: asyncio.sleep(0), text="follow-up", metadata=metadata)
+        seen.append(True)
+
+    fw = _async_firewall(monkeypatch, held, on_classify=observe)
+    await asyncio.wait_for(fw.protect(lambda: asyncio.sleep(0), text="prompt", metadata=metadata), WAIT_SECONDS)
+    assert seen == [True]
+    await fw.aclose()
+
+
+@pytest.mark.asyncio
+async def test_observer_child_does_not_inherit_admission_during_close(monkeypatch):
+    held = AsyncHeldClassification()
+    seen = []
+
+    async def observe(_event):
+        async def check():
+            with pytest.raises(RuntimeError, match="closing"):
+                fw._check_client_lifecycle()
+            seen.append(True)
+
+        await asyncio.create_task(check())
+
+    fw = _async_firewall(monkeypatch, held, mode="shadow", on_classify=observe)
+    await fw.protect(lambda: asyncio.sleep(0), text="background")
+    await asyncio.wait_for(held.started.wait(), WAIT_SECONDS)
+    closing = asyncio.create_task(fw.aclose())
+    await asyncio.sleep(0)
+    held.release.set()
+    await asyncio.wait_for(closing, WAIT_SECONDS)
+    assert seen == [True]
+
+
+@pytest.mark.asyncio
+async def test_idle_flush_binds_and_checks_its_event_loop():
+    fw = AsyncFirewall(api_key="sk", api_url=URL)
+    await fw.flush()
+    with pytest.raises(RuntimeError, match="different event loop"):
+        await asyncio.to_thread(lambda: asyncio.run(fw.flush()))
+    await fw.flush()
+    await fw.aclose()

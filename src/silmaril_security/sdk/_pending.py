@@ -26,7 +26,7 @@ BACKGROUND_RETRIES = 1
 MAX_DEFERRED_SCOPES = 4096
 _CLOSED_LOOP_RECHECK_SECONDS = 0.1
 RETRY_LIMIT: ContextVar[int | None] = ContextVar("silmaril_retry_limit", default=None)
-QUEUED: ContextVar[bool] = ContextVar("silmaril_queued", default=False)
+QUEUED: ContextVar[AsyncPendingVerdicts | None] = ContextVar("silmaril_queued", default=None)
 SLOT: ContextVar[Callable[[], None] | None] = ContextVar("silmaril_slot", default=None)
 _ASYNC_LINKS: ContextVar[tuple[asyncio.Task[Any], ...]] = ContextVar("silmaril_async_links", default=())
 _DECISIONS: ContextVar[tuple[Future[Any], ...]] = ContextVar("silmaril_decisions", default=())
@@ -34,6 +34,16 @@ MAX_OUTCOME_THREADS = DEFAULT_MAX_CONCURRENT * DEFAULT_MAX_QUEUED
 
 _Verdict = TypeVar("_Verdict")
 _Result = TypeVar("_Result")
+
+
+@contextmanager
+def observer_retries() -> Iterator[None]:
+    """Nested calls from an observer use their own client's retry budget."""
+    token = RETRY_LIMIT.set(None)
+    try:
+        yield
+    finally:
+        RETRY_LIMIT.reset(token)
 
 
 def conversation_id(metadata: Any) -> str | None:
@@ -60,6 +70,9 @@ def release_slot() -> None:
     callback that flushes or closes cannot hold the slot that independent
     queued work needs to finish.
     """
+    # The send has finished. Client and framework observers (and tasks
+    # they create) are independent of the admission granted to that send.
+    QUEUED.set(None)
     release = SLOT.get()
     if release is not None:
         release()
@@ -154,17 +167,21 @@ class _Depths:
         self._depths: dict[str, int] = {}
 
     def enter(self, conversation: str | None, background: bool) -> bool:
+        if not background:
+            return True
         depth = self._depths.get(conversation, 0) if conversation is not None else 0
-        if background and (depth >= self._max_queued or self._background >= self._max_background):
+        if depth >= self._max_queued or self._background >= self._max_background:
             LOG.warning("dropped background classification: queue is full")
             return False
         if conversation is not None:
             self._depths[conversation] = depth + 1
-        self._background += background
+        self._background += 1
         return True
 
     def leave(self, conversation: str | None, background: bool) -> None:
-        self._background -= background
+        if not background:
+            return
+        self._background -= 1
         if conversation is None:
             return
         depth = self._depths[conversation] - 1
@@ -207,6 +224,9 @@ class PendingVerdicts:
 
         Cancelling the returned future before it is sent withdraws the request.
         """
+        # A worker cannot safely join a second classification on the same pool.
+        if not background and getattr(self._worker, "classifying", False):
+            raise RuntimeError("cannot wait for a classification inside a queued classification callback")
         pending: Future[_Verdict | None] = Future()
         link: Future[None] = Future()
         context = copy_context()
@@ -267,6 +287,9 @@ class PendingVerdicts:
 
         def start(done: Future[_Verdict]) -> None:
             if decided.cancelled():
+                # cancel() ran the done callbacks, but wait() still needs the
+                # executor notification, even when we skip dispatch entirely.
+                decided.set_running_or_notify_cancel()
                 return
             try:
                 if not done.cancelled() and done.exception() is None and handled(done.result()):
@@ -333,6 +356,7 @@ class PendingVerdicts:
         background: bool,
     ) -> None:
         self._worker.active = True
+        self._worker.classifying = True
         try:
             if pending.set_running_or_notify_cancel():
                 try:
@@ -342,6 +366,7 @@ class PendingVerdicts:
                 else:
                     pending.set_result(outcome)
         finally:
+            self._worker.classifying = False
             self._worker.active = False
             with self._lock:
                 self._outstanding.discard(link)
@@ -411,6 +436,11 @@ class AsyncPendingVerdicts:
         """
         if self.closing:
             raise RuntimeError("AsyncFirewall is closing")
+        # An observer and its child tasks still hold the conversation link.
+        if not background and conversation is not None and self._skippable(
+            self._tails.get(conversation), set(self._active_links())
+        ):
+            raise RuntimeError("cannot wait for the same conversation inside a queued classification callback")
         loop = asyncio.get_running_loop()
         if self._slots is None:
             self._slots = asyncio.Semaphore(self._max_concurrent)
@@ -440,7 +470,7 @@ class AsyncPendingVerdicts:
     ) -> None:
         if background:
             RETRY_LIMIT.set(BACKGROUND_RETRIES)
-        QUEUED.set(True)
+        QUEUED.set(self)
         if previous is not None:
             await asyncio.wait({previous})
         slots = self._slots

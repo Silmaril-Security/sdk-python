@@ -542,3 +542,16 @@ def test_parallel_tool_result_with_an_unpaired_surrogate_is_classified(monkeypat
 
     assert result.content == text and response.content == "answer"
     assert hooks.count(HookLabel.TOOL_RESPONSE) == 1
+
+
+def test_deepagents_observer_retry_budget(monkeypatch):
+    from silmaril_security.sdk._pending import RETRY_LIMIT
+
+    held = HeldClassification()
+    held.release.set()
+    fw = _firewall(monkeypatch, held, mode="shadow")
+    limits = []
+    middleware = create_deepagents_middleware(fw, on_classify=lambda _: limits.append(RETRY_LIMIT.get()))
+    middleware.wrap_model_call(_request([HumanMessage("question")]), lambda _: AIMessage("answer"))
+    fw.flush()
+    assert limits == [None, None]

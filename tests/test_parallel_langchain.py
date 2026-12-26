@@ -565,3 +565,37 @@ async def test_async_handler_callback_that_flushes_frees_its_slot(monkeypatch, c
 
     await asyncio.wait_for(flushed.wait(), WAIT_SECONDS)
     assert sent == ["first", "second"]
+
+
+def test_langchain_observer_retry_budget(monkeypatch):
+    from silmaril_security.sdk._pending import RETRY_LIMIT
+
+    held = HeldClassification()
+    held.release.set()
+    fw = _firewall(monkeypatch, held, mode="shadow")
+    limits = []
+    handler = fw.as_langchain_handler(on_classify=lambda _: limits.append(RETRY_LIMIT.get()))
+    handler.on_chat_model_start(serialized={}, messages=USER, run_id=uuid4())
+    fw.flush()
+    assert limits == [None]
+
+
+@pytest.mark.asyncio
+async def test_async_langchain_observer_retry_budget(monkeypatch):
+    from silmaril_security.sdk._pending import RETRY_LIMIT
+
+    held = AsyncHeldClassification()
+    held.release.set()
+    fw = AsyncFirewall(api_key="sk", api_url=URL, mode="shadow")
+    monkeypatch.setattr(fw, "_classify_raw", held)
+    limits = []
+
+    async def observe(_):
+        await asyncio.sleep(0)
+        limits.append(RETRY_LIMIT.get())
+
+    handler = fw.as_async_langchain_handler(on_classify=observe)
+    await handler.on_chat_model_start(serialized={}, messages=USER, run_id=uuid4())
+    await handler.flush()
+    await fw.aclose()
+    assert limits == [None]

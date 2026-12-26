@@ -11,6 +11,27 @@
   `requested="decision"` and `acknowledged=None`. A call that also sends
   custom outcomes keeps the custom outcomes rules first.
 
+## 1.1.6
+
+- Respect retry budgets in framework callbacks and check event loop ownership when flushing an asynchronous client.
+
+## 1.1.5
+
+- Reject nested foreground waits on the synchronous classification pool or the active asynchronous conversation. Keep shutdown admission local to the queued client and clear it around user callbacks.
+
+## 1.1.4
+
+- Keep the retry limit for background checks local to classification so calls from sync and async observers use their own retry budgets.
+
+## 1.1.3
+
+- Let a waiting synchronous `flush()` finish when a parallel adapter cancels a deferred decision before dispatch.
+
+## 1.1.2
+
+- Keep foreground work out of the per-conversation background queue limit.
+- Use absolute repository links in the package description.
+
 ## 1.1.1
 
 - Use the published SDK 1.1.0 pin in the README so the outcomes constructor examples work.
