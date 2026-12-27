@@ -42,7 +42,7 @@ pip install silmaril-security-sdk
 For reproducible installs, pin a tagged release:
 
 ```sh
-pip install silmaril-security-sdk==1.1.5
+pip install silmaril-security-sdk==1.2.0
 ```
 
 Use a GitHub branch install only when you intentionally want the current branch
@@ -523,9 +523,9 @@ that field and the response's `outcome` with it, so the block stands. A call wit
 outcomes is never sent to version 1 of the classify API: when version 2 answers
 HTTP 404 or 405, or 403 with API Gateway's missing-route answer
 (`{"message": "Missing Authentication Token"}`), the error carries that
-response as its cause, and the next call tries version 2 again. Any other 403,
-such as a revoked key, raises `SilmarilApiError`, which fail-open adapters let
-through. Fail-open adapters propagate `OutcomesCompatibilityError`, and when
+response as its cause, and the next call tries version 2 again. With decision
+review, any other 403 raises `ReviewCompatibilityError`. Otherwise it raises
+`SilmarilApiError`, which fail-open adapters let through. Fail-open adapters propagate `OutcomesCompatibilityError`, and when
 the check ran in the background `flush()` raises it for every flush waiting
 when the check failed; a later flush does not. An error from a background
 check that failed before any flush began is only logged, through the

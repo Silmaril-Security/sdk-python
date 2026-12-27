@@ -374,9 +374,13 @@ class SilmarilDeepAgentsMiddleware(AgentMiddleware):
         if not isinstance(self.firewall, AsyncFirewall):
             if self.background and text.strip():
                 return self._classify_decision(text, hook, request, tool_name, key, tool_input)
-            decision = await self._adispatch(
-                self._checked(text, hook, tool_name, metadata), text, hook, tool_name, metadata, tool_input
+            checked = await asyncio.wrap_future(
+                self._sync_firewall()._pending.submit(
+                    partial(self._checked, text, hook, tool_name, metadata), conversation_id(metadata)
+                )
             )
+            assert checked is not None  # Only background submissions can be dropped.
+            decision = await self._adispatch(checked, text, hook, tool_name, metadata, tool_input)
             self._remember_verdict(key, decision)
             return decision
         decide = partial(self._adecide, self.firewall, text, hook, tool_name, metadata, tool_input)

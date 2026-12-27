@@ -211,6 +211,7 @@ class PendingVerdicts:
         self._tails: dict[str, Future[None]] = {}
         self._outstanding: set[Future[None]] = set()
         self._loops: dict[Future[Any], asyncio.AbstractEventLoop] = {}
+        self._flushers: dict[object, tuple[set[Future[None]], set[Future[None]]]] = {}
         self.unevaluated = _Unevaluated()
 
     def submit(
@@ -384,10 +385,30 @@ class PendingVerdicts:
         """
         if getattr(self._worker, "active", False):
             raise RuntimeError("flush() cannot run inside a queued classification callback")
-        own = _DECISIONS.get()
+        token = object()
+        with self._lock:
+            own = self._outstanding.intersection(_DECISIONS.get())
+            excluded = own.copy()
+            if own:
+                # Remember overlapping handlers until this caller returns, even
+                # if a peer finishes flushing before our next wait iteration.
+                for peer, peer_excluded in self._flushers.values():
+                    peer_excluded.update(own)
+                    excluded.update(peer)
+                self._flushers[token] = (own, excluded)
+        try:
+            self._wait_for_pending(excluded)
+        finally:
+            if own:
+                with self._lock:
+                    del self._flushers[token]
+
+    def _wait_for_pending(self, excluded: set[Future[None]]) -> None:
+        inside = bool(excluded)
         while True:
             with self._lock:
-                waiting = self._outstanding.difference(own)
+                # External callers have no exclusions.
+                waiting = self._outstanding.difference(excluded)
                 loops = {held: self._loops[held] for held in waiting if held in self._loops}
                 closed = {held for held, loop in loops.items() if loop.is_closed()}
                 for held in closed:
@@ -398,7 +419,8 @@ class PendingVerdicts:
                 return
             if _running_loop() in loops.values():
                 raise RuntimeError("flush() would block the event loop its checks run on; call it with asyncio.to_thread()")
-            wait(outstanding, timeout=_CLOSED_LOOP_RECHECK_SECONDS if loops else None)
+            # A peer can start flushing after the snapshot was taken.
+            wait(outstanding, timeout=_CLOSED_LOOP_RECHECK_SECONDS if loops or inside else None)
 
 
 class AsyncPendingVerdicts:

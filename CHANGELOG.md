@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Keep synchronous transport off the async Deep Agents event loop and prevent concurrent handler flushes from waiting on each other. Clarify error precedence and update the install example.
+
 ## 1.2.0
 
 - Accept the `decision` review level (Classify contract 2.2.0) on the client

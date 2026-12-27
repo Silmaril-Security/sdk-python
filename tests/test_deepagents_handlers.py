@@ -748,3 +748,41 @@ async def test_a_handler_that_edits_its_tool_input_does_not_change_the_call(kind
         await runtime.middleware.awrap_tool_call(asked, ahandler)
 
     assert seen == [{"limit": 5}] and asked.tool_call["args"] == {"limit": 5}
+
+@pytest.mark.asyncio
+async def test_concurrent_handler_flushes_do_not_wait_for_each_other():
+    runtime = connect("sync", [])
+    start = asyncio.Event()
+    release = asyncio.Event()
+    drained = [asyncio.Event(), asyncio.Event()]
+
+    async def handler(done: asyncio.Event) -> None:
+        await start.wait()
+        await asyncio.to_thread(runtime.client.flush)
+        done.set()
+        await release.wait()
+
+    tasks = [runtime.client._pending.hold(handler(done)) for done in drained]
+    start.set()
+    external = asyncio.create_task(asyncio.to_thread(runtime.client.flush))
+    try:
+        await asyncio.wait_for(asyncio.gather(*(done.wait() for done in drained)), 5)
+        assert not external.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, external), 5)
+
+
+@pytest.mark.asyncio
+async def test_sync_client_classifies_async_tool_calls_off_the_event_loop():
+    loop_thread = threading.get_ident()
+    threads: list[int] = []
+
+    def answer(_payload: Any) -> Any:
+        threads.append(threading.get_ident())
+        return CLEAN
+
+    runtime = connect("sync", [], answer=answer)
+    middleware = create_deepagents_middleware(runtime.client, parallel=False)
+    await call("async", "tool", middleware, request(), tool_result(), [])
+    assert threads and loop_thread not in threads
