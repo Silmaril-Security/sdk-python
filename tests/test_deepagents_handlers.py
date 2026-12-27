@@ -754,19 +754,19 @@ async def test_concurrent_handler_flushes_do_not_wait_for_each_other():
     runtime = connect("sync", [])
     start = asyncio.Event()
     release = asyncio.Event()
-    drained = asyncio.Event()
+    drained = [asyncio.Event(), asyncio.Event()]
 
-    async def handler() -> None:
+    async def handler(done: asyncio.Event) -> None:
         await start.wait()
         await asyncio.to_thread(runtime.client.flush)
-        drained.set()
+        done.set()
         await release.wait()
 
-    tasks = [runtime.client._pending.hold(handler()) for _ in range(2)]
+    tasks = [runtime.client._pending.hold(handler(done)) for done in drained]
     start.set()
     external = asyncio.create_task(asyncio.to_thread(runtime.client.flush))
     try:
-        await asyncio.wait_for(drained.wait(), 5)
+        await asyncio.wait_for(asyncio.gather(*(done.wait() for done in drained)), 5)
         assert not external.done()
     finally:
         release.set()

@@ -211,7 +211,7 @@ class PendingVerdicts:
         self._tails: dict[str, Future[None]] = {}
         self._outstanding: set[Future[None]] = set()
         self._loops: dict[Future[Any], asyncio.AbstractEventLoop] = {}
-        self._flushers: dict[object, set[Future[None]]] = {}
+        self._flushers: dict[object, tuple[set[Future[None]], set[Future[None]]]] = {}
         self.unevaluated = _Unevaluated()
 
     def submit(
@@ -388,24 +388,27 @@ class PendingVerdicts:
         token = object()
         with self._lock:
             own = self._outstanding.intersection(_DECISIONS.get())
+            excluded = own.copy()
             if own:
-                self._flushers[token] = own
+                # Remember overlapping handlers until this caller returns, even
+                # if a peer finishes flushing before our next wait iteration.
+                for peer, peer_excluded in self._flushers.values():
+                    peer_excluded.update(own)
+                    excluded.update(peer)
+                self._flushers[token] = (own, excluded)
         try:
-            self._wait_for_pending(inside=bool(own))
+            self._wait_for_pending(excluded)
         finally:
             if own:
                 with self._lock:
                     del self._flushers[token]
 
-    def _wait_for_pending(self, *, inside: bool) -> None:
+    def _wait_for_pending(self, excluded: set[Future[None]]) -> None:
+        inside = bool(excluded)
         while True:
             with self._lock:
-                # Handlers flushing concurrently cannot wait for one another.
-                # External callers still wait for every handler to return.
-                waiting = self._outstanding.copy()
-                if inside:
-                    for held_by_caller in self._flushers.values():
-                        waiting.difference_update(held_by_caller)
+                # External callers have no exclusions.
+                waiting = self._outstanding.difference(excluded)
                 loops = {held: self._loops[held] for held in waiting if held in self._loops}
                 closed = {held for held, loop in loops.items() if loop.is_closed()}
                 for held in closed:
