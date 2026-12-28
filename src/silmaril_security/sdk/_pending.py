@@ -441,7 +441,9 @@ class AsyncPendingVerdicts:
         self._previous: dict[asyncio.Task[Any], asyncio.Task[None]] = {}
         self._links: dict[asyncio.Future[Any], asyncio.Task[None]] = {}
         self._closers: dict[asyncio.Task[Any], tuple[asyncio.Task[Any], ...]] = {}
-        self._flushers: dict[asyncio.Task[Any], tuple[asyncio.Task[Any], ...]] = {}
+        self._flushers: dict[
+            asyncio.Task[Any], tuple[tuple[asyncio.Task[Any], ...], set[asyncio.Task[Any]]]
+        ] = {}
         self._skips = asyncio.Event()
         self.unevaluated = _Unevaluated()
 
@@ -566,13 +568,6 @@ class AsyncPendingVerdicts:
             link = self._previous.get(link)
         return False
 
-    def _excluded(self, inside: bool, closing: bool) -> set[asyncio.Task[Any]]:
-        if closing:
-            held = list(self._closers.values())
-        else:
-            held = [*self._closers.values(), *self._flushers.values()] if inside else []
-        return {link for links in held for link in links}
-
     def _active_links(self) -> tuple[asyncio.Task[Any], ...]:
         # Child tasks created by a classification callback inherit its links.
         return tuple(link for link in _ASYNC_LINKS.get() if link in self._outstanding)
@@ -606,12 +601,21 @@ class AsyncPendingVerdicts:
         that are awaiting the close.
         """
         own = self._active_links() if caller is not None else ()
+        peers = set(own)
         if caller is not None and own:
-            self._flushers[caller] = own
+            # A peer can finish flushing before this task wakes up, yet keep
+            # its callback open until our own flush completes.
+            for links, skipped in self._flushers.values():
+                skipped.update(own)
+                peers.update(links)
+            self._flushers[caller] = (own, peers)
             self._skips.set()
         try:
             while True:
-                excluded = self._excluded(bool(own), closing)
+                excluded = set() if closing else peers.copy()
+                if closing or own:
+                    for links in self._closers.values():
+                        excluded.update(links)
                 waiting = {link for link in self._outstanding if not self._skippable(link, excluded)}
                 if not waiting:
                     return

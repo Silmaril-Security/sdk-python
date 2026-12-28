@@ -719,6 +719,7 @@ async def test_concurrent_callbacks_that_flush_do_not_wait_for_each_other(monkey
     held = AsyncHeldClassification()
     held.release.set()
     flushed: list[str] = []
+    both_flushed = asyncio.Event()
     inside = 0
     entered = asyncio.Event()
 
@@ -730,6 +731,10 @@ async def test_concurrent_callbacks_that_flush_do_not_wait_for_each_other(monkey
         await asyncio.wait_for(entered.wait(), WAIT_SECONDS)
         await fw.flush()
         flushed.append(event.text)
+        if len(flushed) == 2:
+            both_flushed.set()
+        # Keep both callbacks alive until both inner flushes have returned.
+        await asyncio.wait_for(both_flushed.wait(), WAIT_SECONDS)
 
     fw = _async_firewall(monkeypatch, held, mode="shadow", on_classify=flush_inside)
 
