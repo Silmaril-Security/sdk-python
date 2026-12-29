@@ -149,9 +149,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install minimum supported integration
+        env:
+          BUILD_TOOLS: ${{ matrix.build_tools }}
         run: |
+          read -r -a build_tools <<< "$BUILD_TOOLS"
           python -m pip install -e ".[${{ matrix.extras }}]" ${{ matrix.dependencies }} \
-            "pytest>=7.4.0" "pytest-asyncio>=0.23.0" "pytest-timeout>=2.2.0" ${{ matrix.build_tools }}
+            "pytest>=7.4.0" "pytest-asyncio>=0.23.0" "pytest-timeout>=2.2.0" "${build_tools[@]}"
           python -m pip check
       - name: Require the selected integration
         run: python -c "import ${{ matrix.module }}"
