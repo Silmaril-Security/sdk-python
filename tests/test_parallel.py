@@ -18,7 +18,7 @@ from silmaril_security.sdk import (
     _pending,
 )
 from silmaril_security.sdk import firewall as firewall_module
-from silmaril_security.sdk._pending import RETRY_LIMIT
+from silmaril_security.sdk._pending import RETRY_LIMIT, decide_beside
 from silmaril_security.sdk.firewall import _retry_budget
 
 URL = "https://api.test.invalid/classify"
@@ -719,6 +719,7 @@ async def test_concurrent_callbacks_that_flush_do_not_wait_for_each_other(monkey
     held = AsyncHeldClassification()
     held.release.set()
     flushed: list[str] = []
+    both_flushed = asyncio.Event()
     inside = 0
     entered = asyncio.Event()
 
@@ -730,6 +731,10 @@ async def test_concurrent_callbacks_that_flush_do_not_wait_for_each_other(monkey
         await asyncio.wait_for(entered.wait(), WAIT_SECONDS)
         await fw.flush()
         flushed.append(event.text)
+        if len(flushed) == 2:
+            both_flushed.set()
+        # Keep both callbacks alive until both inner flushes have returned.
+        await asyncio.wait_for(both_flushed.wait(), WAIT_SECONDS)
 
     fw = _async_firewall(monkeypatch, held, mode="shadow", on_classify=flush_inside)
 
@@ -883,3 +888,27 @@ async def test_idle_flush_binds_and_checks_its_event_loop():
         await asyncio.to_thread(lambda: asyncio.run(fw.flush()))
     await fw.flush()
     await fw.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_verdict_survives_operation_cleanup():
+    joining = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    async def operation():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaned_up.set()
+            return "partial result"
+
+    async def decide(result, join):
+        joining.set()
+        return await join()
+
+    protected = asyncio.create_task(decide_beside(asyncio.sleep(0, result=verdict()), operation(), decide))
+    await asyncio.wait_for(joining.wait(), WAIT_SECONDS)
+    protected.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(protected, WAIT_SECONDS)
+    assert cleaned_up.is_set()

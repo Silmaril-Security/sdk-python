@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2
+
+- Preserve caller cancellation after an allow verdict even if the operation returns during cleanup.
+- Keep concurrent async handler flushes from waiting on each other. Clarify which error a missing route returns with custom outcomes.
+
 ## 1.2.1
 
 - Keep synchronous transport off the async Deep Agents event loop and prevent concurrent handler flushes from waiting on each other. Clarify error precedence and update the install example.
