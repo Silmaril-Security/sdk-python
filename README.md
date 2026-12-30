@@ -808,8 +808,10 @@ multiple items does not connect them into a sequence.
 ## Batch Classification
 
 `classify_batch()` is deprecated and emits `DeprecationWarning`. Send one
-`classify()` per input instead; a batch cannot carry custom outcomes, so on a
-client with custom outcomes it raises `OutcomesCompatibilityError`.
+`classify()` per input instead. A batch cannot carry custom outcomes. If a
+custom outcome applies to any item, the call raises `OutcomesCompatibilityError`.
+When rules are limited to specific hooks, pass a hook for every item. Omitting
+one raises `ValueError`. A batch whose hooks match no custom rules can proceed.
 
 The Firewall API accepts up to 100 independent texts per `classify_batch()`
 call. For larger inputs, split the texts and their per-item arguments across

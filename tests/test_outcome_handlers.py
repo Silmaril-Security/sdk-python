@@ -867,7 +867,8 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_flush_raises_once_when_a_background_checks_outcomes_were_not_evaluated_while_it_waited(kind):
+@pytest.mark.parametrize("review", [None, "deep"])
+async def test_flush_raises_once_when_a_background_checks_outcomes_were_not_evaluated_while_it_waited(kind, review):
     released = threading.Event()
 
     def answer(_payload: dict[str, Any]) -> tuple[int, Any]:
@@ -875,7 +876,7 @@ async def test_flush_raises_once_when_a_background_checks_outcomes_were_not_eval
             released.wait(5)
         return 200, results(decision())
 
-    runtime = connect(kind, [], answer=answer, mode="warn", outcomes={"scraping": SCRAPING})
+    runtime = connect(kind, [], answer=answer, mode="warn", review=review, outcomes={"scraping": SCRAPING})
 
     assert await runtime.call("protect", operation(kind), text="event", hook="user_input") == "done"
     if kind == "sync":
