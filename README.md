@@ -460,11 +460,16 @@ starts in its own context, directly or through LangChain or
 2,048 are busy, a further check's handlers fail at once with
 `FirewallMiddlewareError` instead of waiting, so a full pool never hangs a
 call. A check a handler starts counts against the same 2,048 and fails the
-same way. `flush()` waits for
-running handlers too, and a handler cannot call `flush()` itself. With the
-async Deep Agents hooks on a synchronous client, `flush()` also waits for
-handlers running on the event loop; call it with `asyncio.to_thread()` from
-that loop, since blocking the loop would keep them from finishing. The run a
+same way.
+
+`flush()` waits for running handlers. Calling synchronous `fw.flush()` on
+the same queue from its handler thread raises `RuntimeError`. An async
+handler can use `await fw.flush()` with an asynchronous client or
+`await asyncio.to_thread(fw.flush)` with a synchronous client. Both wait
+for other work and skip the handler's own pending decision. With async
+Deep Agents hooks, keep the event loop free so other handlers can finish.
+
+The run a
 handler belongs to joins it at its next boundary. With the LangChain handler,
 a run that fails cancels the handlers it has not joined. With the Deep Agents
 middleware, a model call that fails cancels the handlers of the checks it has
