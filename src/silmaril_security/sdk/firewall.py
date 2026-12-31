@@ -232,8 +232,14 @@ def _block_results(
     review: ReviewLevel | None,
     outcomes_sent: bool = False,
 ) -> list[BlockResult]:
-    if outcomes_sent and not is_v2_response(body):
-        raise OutcomesCompatibilityError("the deployment answered with a version 1 response")
+    if outcomes_sent:
+        if not is_v2_response(body):
+            raise OutcomesCompatibilityError("the deployment answered with a version 1 response")
+        # Waiting flushes must see the outcomes error even if review is also missing.
+        if isinstance(body["results"], list) and any(
+            isinstance(item, Mapping) and "outcomes" not in item for item in body["results"]
+        ):
+            raise OutcomesCompatibilityError("the response has no outcomes field")
     _require_review_acknowledgement(body, review)
     if is_v2_response(body):
         results, response_modes = body["results"], repeat(None)
@@ -242,10 +248,6 @@ def _block_results(
         results = adapt_v1_response(body)["results"]
     if not isinstance(results, list):
         raise ValueError("Firewall: backend response 'results' must be a list")
-    if outcomes_sent and any(
-        isinstance(item, Mapping) and "outcomes" not in item for item in results
-    ):
-        raise OutcomesCompatibilityError("the response has no outcomes field")
     if len(results) != expected_length:
         raise ValueError(
             f"Firewall: results length {len(results)} does not match texts length "

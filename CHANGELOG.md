@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.3
+
+- Propagate caller cancellation during parallel Deep Agents cleanup.
+- Report unevaluated custom outcomes to waiting flushes even when the response also omits the review acknowledgement.
+
 ## 1.2.2
 
 - Preserve caller cancellation after an allow verdict even if the operation returns during cleanup.

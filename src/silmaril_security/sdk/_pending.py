@@ -647,8 +647,11 @@ async def race(
         await asyncio.wait({verdict_task, running}, return_when=asyncio.FIRST_COMPLETED)
         if verdict_task.done() and stops(verdict_task.result()):
             return verdict_task.result(), None
-        result = await running
-        verdict = await verdict_task
+        # Let finally cancel the child. Its cleanup may catch CancelledError
+        # and return a value, which must not swallow the caller's cancellation.
+        # Collect an already finished operation before a waiting handler runs.
+        result = await asyncio.shield(running)
+        verdict = await asyncio.shield(verdict_task)
         return verdict, None if stops(verdict) else result
     finally:
         verdict_task.cancel()

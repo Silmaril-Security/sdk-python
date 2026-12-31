@@ -18,7 +18,7 @@ from silmaril_security.sdk import (
     _pending,
 )
 from silmaril_security.sdk import firewall as firewall_module
-from silmaril_security.sdk._pending import RETRY_LIMIT, decide_beside
+from silmaril_security.sdk._pending import RETRY_LIMIT, decide_beside, race
 from silmaril_security.sdk.firewall import _retry_budget
 
 URL = "https://api.test.invalid/classify"
@@ -891,7 +891,8 @@ async def test_idle_flush_binds_and_checks_its_event_loop():
 
 
 @pytest.mark.asyncio
-async def test_cancellation_after_verdict_survives_operation_cleanup():
+@pytest.mark.parametrize("use_race", [False, True])
+async def test_cancellation_after_verdict_survives_operation_cleanup(use_race):
     joining = asyncio.Event()
     cleaned_up = asyncio.Event()
 
@@ -906,7 +907,14 @@ async def test_cancellation_after_verdict_survives_operation_cleanup():
         joining.set()
         return await join()
 
-    protected = asyncio.create_task(decide_beside(asyncio.sleep(0, result=verdict()), operation(), decide))
+    def stops(result):
+        joining.set()
+        return False
+
+    pending = asyncio.sleep(0, result=verdict())
+    protected = asyncio.create_task(
+        race(pending, operation(), stops) if use_race else decide_beside(pending, operation(), decide)
+    )
     await asyncio.wait_for(joining.wait(), WAIT_SECONDS)
     protected.cancel()
     with pytest.raises(asyncio.CancelledError):

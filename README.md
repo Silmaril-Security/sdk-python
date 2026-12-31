@@ -460,11 +460,16 @@ starts in its own context, directly or through LangChain or
 2,048 are busy, a further check's handlers fail at once with
 `FirewallMiddlewareError` instead of waiting, so a full pool never hangs a
 call. A check a handler starts counts against the same 2,048 and fails the
-same way. `flush()` waits for
-running handlers too, and a handler cannot call `flush()` itself. With the
-async Deep Agents hooks on a synchronous client, `flush()` also waits for
-handlers running on the event loop; call it with `asyncio.to_thread()` from
-that loop, since blocking the loop would keep them from finishing. The run a
+same way.
+
+`flush()` waits for running handlers. Calling synchronous `fw.flush()` on
+the same queue from its handler thread raises `RuntimeError`. An async
+handler can use `await fw.flush()` with an asynchronous client or
+`await asyncio.to_thread(fw.flush)` with a synchronous client. Both wait
+for other work and skip the handler's own pending decision. With async
+Deep Agents hooks, keep the event loop free so other handlers can finish.
+
+The run a
 handler belongs to joins it at its next boundary. With the LangChain handler,
 a run that fails cancels the handlers it has not joined. With the Deep Agents
 middleware, a model call that fails cancels the handlers of the checks it has
@@ -779,7 +784,7 @@ event for that conversation.
 - `SilmarilApiError`: raised when the firewall API responds with status 300 or higher, including redirects (`allow_redirects=False` / `follow_redirects=False`). Status 408, 429, 500, 502, 503, and 504 are retried first and raise this error once retries are exhausted. Status 403, 404, and 405 from `/v2/classify` raise it only when `/classify` also fails, with the `/classify` status and body; a call with custom outcomes or `"decision"` review is not sent to `/classify`. A call with custom outcomes and without `"decision"` review raises it with the `/v2/classify` status and body for a 403 that is not API Gateway's missing-route answer. Carries `status`, `status_text`, and a 64 KiB-capped `body`. The default exception message omits the body.
 - `FirewallBlockedException`: raised by `classify()` and by LangChain handlers when a `"block"` action has effective Block mode. Carries `prompt_text`, `hook`, `tool_name`, and `result`, the `BlockResult` with the decision and its evidence. LangChain handlers set `run_id`, and direct client calls leave it `None`.
 - `BatchFirewallBlockedException`: raised by `classify_batch()` when one or more items are blocked under effective Block mode. Carries `blocked` (index, text, hook, tool name, and result for each blocked item) and `results` (the full batch).
-- `ReviewCompatibilityError`: raised when an explicit `"standard"`, `"deep"`, or `"decision"` selection is missing from or does not exactly equal the top-level `review` acknowledgement, and when `/v2/classify` answers a `"decision"` call with HTTP 403, 404, or 405. If the request also sends custom outcomes, a missing route returns `OutcomesCompatibilityError` instead. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
+- `ReviewCompatibilityError`: raised when an explicit `"standard"`, `"deep"`, or `"decision"` selection is missing from or does not exactly equal the top-level `review` acknowledgement, and when `/v2/classify` answers a `"decision"` call with HTTP 403, 404, or 405. If the request also sends custom outcomes, a missing route or absent `outcomes` field takes precedence and raises `OutcomesCompatibilityError`. The SDK does not retry a successful response with that missing or mismatched acknowledgement. Transient transport and retryable HTTP failures can still be retried before that response arrives. Carries `requested` and `acknowledged`.
 
 - `OutcomesCompatibilityError`: raised when a call sent custom outcomes and the deployment did not evaluate them or refused them. Fail-open adapters propagate it.
 - `FirewallMiddlewareError`: raised when an outcome handler calls `call_next()` with arguments, more than once, or after it returned; when it calls `ctx.respond(None)`; when a synchronous client is given an `async def` handler; when a Deep Agents handler returns a LangGraph `Command` anywhere but the model's turn, or one that does more than update state; when a handler answers a protected tool's tool call with a `Command`; when a synchronous handler under an async client returns a value after calling `call_next()`; and when every outcome thread is busy, so a queued check's handlers cannot start.
@@ -808,8 +813,10 @@ multiple items does not connect them into a sequence.
 ## Batch Classification
 
 `classify_batch()` is deprecated and emits `DeprecationWarning`. Send one
-`classify()` per input instead; a batch cannot carry custom outcomes, so on a
-client with custom outcomes it raises `OutcomesCompatibilityError`.
+`classify()` per input instead. A batch cannot carry custom outcomes. If a
+custom outcome applies to any item, the call raises `OutcomesCompatibilityError`.
+When rules are limited to specific hooks, pass a hook for every item. Omitting
+one raises `ValueError`. A batch whose hooks match no custom rules can proceed.
 
 The Firewall API accepts up to 100 independent texts per `classify_batch()`
 call. For larger inputs, split the texts and their per-item arguments across
