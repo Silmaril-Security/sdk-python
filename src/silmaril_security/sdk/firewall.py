@@ -240,7 +240,15 @@ def _block_results(
             isinstance(item, Mapping) and "outcomes" not in item for item in body["results"]
         ):
             raise OutcomesCompatibilityError("the response has no outcomes field")
-    _require_review_acknowledgement(body, review)
+    try:
+        _require_review_acknowledgement(body, review)
+    except ReviewCompatibilityError:
+        # Only an outcomes compatibility error takes precedence over review.
+        if outcomes_sent and isinstance(body["results"], list):
+            for item in body["results"]:
+                if isinstance(item, Mapping):
+                    _triggered_outcomes_from_json(item, outcomes_sent=True)
+        raise
     if is_v2_response(body):
         results, response_modes = body["results"], repeat(None)
     else:

@@ -23,6 +23,7 @@ from silmaril_security.sdk import (
     FirewallMiddlewareError,
     HookLabel,
     OutcomesCompatibilityError,
+    ReviewCompatibilityError,
     SilmarilApiError,
     _pending,
 )
@@ -867,14 +868,24 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("reply", [CLEAN, (200, results())], ids=["valid", "empty"])
+async def test_valid_outcomes_still_require_review_acknowledgement(kind, reply):
+    runtime = connect(kind, [reply], review="deep", outcomes={"scraping": SCRAPING})
+    with pytest.raises(ReviewCompatibilityError):
+        await runtime.call("classify", "event")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("review", [None, "deep"])
-async def test_flush_raises_once_when_a_background_checks_outcomes_were_not_evaluated_while_it_waited(kind, review):
+@pytest.mark.parametrize("fields", [{}, {"outcomes": "scraping"}], ids=["missing", "wrong_type"])
+async def test_flush_raises_once_when_a_background_checks_outcomes_were_not_evaluated_while_it_waited(kind, review, fields):
     released = threading.Event()
 
     def answer(_payload: dict[str, Any]) -> tuple[int, Any]:
         if kind == "sync":
             released.wait(5)
-        return 200, results(decision())
+        return 200, results(decision(**fields))
 
     runtime = connect(kind, [], answer=answer, mode="warn", review=review, outcomes={"scraping": SCRAPING})
 
