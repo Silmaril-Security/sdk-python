@@ -240,8 +240,15 @@ def _block_results(
             isinstance(item, Mapping) and "outcomes" not in item for item in body["results"]
         ):
             raise OutcomesCompatibilityError("the response has no outcomes field")
-    else:
+    try:
         _require_review_acknowledgement(body, review)
+    except ReviewCompatibilityError:
+        # Only an outcomes compatibility error takes precedence over review.
+        if outcomes_sent and isinstance(body["results"], list):
+            for item in body["results"]:
+                if isinstance(item, Mapping):
+                    _triggered_outcomes_from_json(item, outcomes_sent=True)
+        raise
     if is_v2_response(body):
         results, response_modes = body["results"], repeat(None)
     else:
@@ -254,15 +261,12 @@ def _block_results(
             f"Firewall: results length {len(results)} does not match texts length "
             f"{expected_length}"
         )
-    decoded = [
+    return [
         _block_result_from_json(
             item, mode=_normalize_mode(response_mode, mode), review=review, outcomes_sent=outcomes_sent
         )
         for item, response_mode in zip(results, response_modes)
     ]
-    if outcomes_sent:
-        _require_review_acknowledgement(body, review)
-    return decoded
 
 
 def _governance_decision_from_json(value: Any) -> GovernanceDecision | None:

@@ -868,8 +868,9 @@ async def test_outcomes_the_deployment_refuses_are_an_error_and_other_422s_are_n
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_valid_outcomes_still_require_review_acknowledgement(kind):
-    runtime = connect(kind, [CLEAN], review="deep", outcomes={"scraping": SCRAPING})
+@pytest.mark.parametrize("reply", [CLEAN, (200, results())], ids=["valid", "empty"])
+async def test_valid_outcomes_still_require_review_acknowledgement(kind, reply):
+    runtime = connect(kind, [reply], review="deep", outcomes={"scraping": SCRAPING})
     with pytest.raises(ReviewCompatibilityError):
         await runtime.call("classify", "event")
 
