@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.4
+
+- Report incompatible custom outcomes to waiting flushes when the response also omits the review acknowledgement.
+
 ## 1.2.3
 
 - Propagate caller cancellation during parallel Deep Agents cleanup.
